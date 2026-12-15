@@ -381,6 +381,129 @@
           }
         }
       ]
+    },
+    {
+      "name": "@onlyfeng/dsh-session-header",
+      "title": {
+        "en": "Session routing header",
+        "zh": "会话请求头"
+      },
+      "description": "Send a session ID only to explicitly selected pi-ai endpoints.",
+      "author": "onlyfeng",
+      "homepage": "https://github.com/onlyfeng/dsh-plugins/tree/main/packages/session-header#readme",
+      "repository": {
+        "url": "https://github.com/onlyfeng/dsh-plugins",
+        "directory": "packages/session-header"
+      },
+      "metadata": {
+        "keywords": [
+          "deepseek-harness",
+          "dsh",
+          "cordis",
+          "plugin",
+          "session-header"
+        ]
+      },
+      "dist-tags": {
+        "latest": "0.1.0"
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1797336645,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "9b760d98f59070a6a2f688c0147bf8c0d66d7c5d",
+            "path": "packages/session-header"
+          },
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@onlyfeng/dsh-task-clock",
+      "title": {
+        "en": "Task clock and interruptible wait",
+        "zh": "任务时钟与可中断等待"
+      },
+      "description": "Expose a rolling UTC deadline and interruptible waits to one selected model.",
+      "author": "onlyfeng",
+      "homepage": "https://github.com/onlyfeng/dsh-plugins/tree/main/packages/task-clock#readme",
+      "repository": {
+        "url": "https://github.com/onlyfeng/dsh-plugins",
+        "directory": "packages/task-clock"
+      },
+      "metadata": {
+        "keywords": [
+          "deepseek-harness",
+          "dsh",
+          "cordis",
+          "plugin",
+          "task-clock"
+        ]
+      },
+      "dist-tags": {
+        "latest": "0.1.0"
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1797336645,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "9b760d98f59070a6a2f688c0147bf8c0d66d7c5d",
+            "path": "packages/task-clock"
+          },
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@onlyfeng/dsh-image-generate",
+      "title": {
+        "en": "Image generation",
+        "zh": "图像生成"
+      },
+      "description": "Generate PNG files using a configured image API and save them in the session workspace.",
+      "author": "onlyfeng",
+      "homepage": "https://github.com/onlyfeng/dsh-plugins/tree/main/packages/image-generate#readme",
+      "repository": {
+        "url": "https://github.com/onlyfeng/dsh-plugins",
+        "directory": "packages/image-generate"
+      },
+      "metadata": {
+        "keywords": [
+          "deepseek-harness",
+          "dsh",
+          "cordis",
+          "plugin",
+          "image-generate"
+        ]
+      },
+      "dist-tags": {
+        "latest": "0.1.0"
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1797336645,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "9b760d98f59070a6a2f688c0147bf8c0d66d7c5d",
+            "path": "packages/image-generate"
+          },
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          }
+        }
+      ]
     }
   ]
 }
