@@ -24,8 +24,8 @@ async function read(signal, operation) {
   }
 }
 
-const unsupportedChange = async () => ({ code: 'failed', message: 'Mark-ready and merge actions are not supported by this provider.' })
-export function createGitLabProvider({ hosts, get, getDiffStats, readReview, writeReview, changeRequestKey }) {
+const readOnly = async () => ({ code: 'failed', message: 'This provider supports read operations only.' })
+export function createGitLabProvider({ hosts, get, getDiffStats, readReview, changeRequestKey }) {
   const overview = createOverview(getDiffStats)
   const allowed = new Set(hosts.map(host => host.toLowerCase()))
   const refGuard = ref => requireValue(validRef(ref, allowed))
@@ -37,6 +37,9 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
   }
   return {
     forge: 'gitlab',
+    hosts: [...allowed],
+    label: 'GitLab',
+    changeRequestNoun: 'merge-request',
     repositoryFromRemote: url => repositoryFromRemote(url, allowed),
     changeRequestFromUrl: url => changeRequestFromUrl(url, allowed),
     changeRequestUrl(ref) { refGuard(ref); return mrUrl(ref) },
@@ -45,9 +48,9 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
         requireValue(allowed.has(host))
         const user = await get(host, 'user', signal)
         requireValue(positive(user?.id))
-        return { state: 'ready', message: null }
+        return { state: 'ready', message: null, signIn: null }
       })
-      return result.state ? result : { state: result.code === 'unauthenticated' ? result.code : 'unavailable', message: result.message }
+      return result.state ? result : { state: result.code === 'unauthenticated' ? result.code : 'unavailable', message: result.message, signIn: null }
     },
     async fetch(refs, signal) {
       const results = new Map()
@@ -77,8 +80,8 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
       }
       fail('too-large', 'Too many merge requests to complete discovery.')
     },
-    markReady: unsupportedChange,
-    merge: unsupportedChange,
+    markReady: readOnly,
+    merge: readOnly,
     diff(ref, head, signal, base) {
       return read(signal, async () => {
         refGuard(ref)
@@ -118,7 +121,6 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
       const { host, owner, name } = ref.repository
       return `https://${host}/${owner}/${name}/-/blob/${commit}/${path.split('/').map(encodeURIComponent).join('/')}`
     },
-    ...(writeReview && { writeReview }),
     ...(readReview && { readReview(ref, head, signal) {
       return read(signal, () => { refGuard(ref); requireValue(sha(head)); return readReview(ref, head, signal) })
     } }),

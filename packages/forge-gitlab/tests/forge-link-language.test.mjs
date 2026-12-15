@@ -45,21 +45,21 @@ test('registers only the two host-link keys under an optional language and relea
   assert.deepEqual(released, ['language', 'dictionary']);
 });
 
-// Run this test file directly with Desktop's Electron in Node mode to exercise the shipped registry.
-const installed = process.versions.electron && process.env.DSH_INSTALL_DIR;
-test('rc.5 LocaleRuntime switches on selection, falls back per key, and unloads cleanly', {
-  skip: !installed && 'requires DSH desktop Electron in Node mode',
+// Set DSH_INSTALL_DIR to an npm or Desktop installation to exercise the shipped registry.
+const installed = process.env.DSH_INSTALL_DIR;
+test('installed LocaleRuntime switches on selection, falls back per key, and unloads cleanly', {
+  skip: !installed && 'requires an installed DSH client locale runtime',
 }, (t) => {
   const resolve = createRequire(join(installed, 'package.json')).resolve;
   const name = '@deepseek-ai/dsh-client-locale';
   const manifest = JSON.parse(readFileSync(resolve(`${name}/package.json`), 'utf8'));
-  if (manifest.version !== '0.2.2-rc.5') return t.skip('targets the rc.5 dictionary contract');
+  if (manifest.version === '0.2.2-rc.3') return t.skip('no external-language catalog');
   let plugin;
   runInNewContext(readFileSync(resolve(`${name}/client`), 'utf8'), {
     window: { __ModuleLoader__: { load: (row) => { plugin = row; } } },
   });
   assert.equal(plugin.id, name);
-  // LocaleRuntime is the compiled package export. View modules are not mounted in this service test.
+  // Exercise the compiled locale service without mounting the view modules.
   const { LocaleRuntime } = plugin.factory(() => ({}));
   const locale = new LocaleRuntime({ emit() {} }, undefined, { languages: ['zh-CN'], preference: null });
   locale.register('forgePanel', 'zh', { 'thread.openOnHost': '在 GitHub 中查看', 'thread.openAll': '在 GitHub 中查看', 'thread.resolve': '解决讨论' });
