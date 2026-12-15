@@ -1,0 +1,4 @@
+- insert:
+    - id: tool-image-generate
+      name: '@onlyfeng/dsh-image-generate'
+      disabled: true

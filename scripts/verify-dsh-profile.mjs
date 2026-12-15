@@ -1,7 +1,7 @@
 // Opt-in integration test. Run with Node and an installed npm DSH CLI.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -19,6 +19,9 @@ const forge = '@deepseek-ai/dsh-experimental-forge-bundle'
 const forgeDir = dirname(require.resolve(forge + '/package.json'))
 const hasBuiltin = readFileSync(join(forgeDir, 'cordis.patch.yml'), 'utf8').includes('@deepseek-ai/dsh-forge-gitlab')
 const installedModules = process.argv[3] && resolve(process.argv[3])
+const optional = ['session-header', 'task-clock', 'image-generate']
+const enabled = version !== '0.3.0-rc.2' ? [] : optional.filter(key =>
+  !installedModules || existsSync(join(installedModules, '@onlyfeng/dsh-' + key, 'package.json')))
 
 function verify(home, builtin) {
   const profile = join(home, 'profiles', 'smoke')
@@ -27,7 +30,7 @@ function verify(home, builtin) {
     mkdirSync(dir, { recursive: true })
   }
   const dependencies = {}
-  for (const key of packages) {
+  for (const key of [...packages, ...enabled]) {
     const name = '@onlyfeng/dsh-' + key
     const from = installedModules ? join(installedModules, name) : join(root, 'packages', key)
     const manifest = JSON.parse(readFileSync(join(from, 'package.json'), 'utf8'))
@@ -47,7 +50,16 @@ function verify(home, builtin) {
       projectKey: 'sample', instanceId: 'test', checkoutRoot: cwd, reportsRoot: join(home, 'reports'),
       gitlab: { host: 'forge.example.test', projectId: 7, projectPath: 'demo/project' },
     }] } },
-    { insert: [{ id: 'verify-plugins', name: './probe.mjs', config: { builtin } }] },
+    ...(enabled.includes('session-header') ? [{ id: 'session-header', disabled: false, config: {
+      targets: [{ provider: 'fixture', baseURL: 'https://models.example.test/api' }],
+    } }] : []),
+    ...(enabled.includes('task-clock') ? [{ id: 'task-clock', disabled: false, config: {
+      provider: 'fixture', model: 'long-task',
+    } }] : []),
+    ...(enabled.includes('image-generate') ? [{ id: 'tool-image-generate', disabled: false, config: {
+      baseURL: 'https://images.example.test', apiKeyEnv: 'IMAGE_FIXTURE_KEY', defaultModel: 'example',
+    } }] : []),
+    { insert: [{ id: 'verify-plugins', name: './probe.mjs', config: { builtin, enabled } }] },
   ]
   writeFileSync(join(profile, 'package.json'), JSON.stringify(manifest))
   writeFileSync(join(profile, 'cordis.yml'), '[]\n')
@@ -57,7 +69,7 @@ function verify(home, builtin) {
     ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1', GLAB_CONFIG_DIR: join(home, 'glab'),
   }
   for (const key of Object.keys(env)) {
-    if (/TOKEN|SECRET|PASSWORD|API_KEY|^DSH_SEARCH_FIXTURE_KEY$/i.test(key)) delete env[key]
+    if (/TOKEN|SECRET|PASSWORD|API_KEY|^DSH_SEARCH_FIXTURE_KEY$|^IMAGE_FIXTURE_KEY$/i.test(key)) delete env[key]
   }
   const child = spawnSync(process.execPath, [cli, '--profile', 'smoke', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
     env, cwd, encoding: 'utf8', timeout: 60_000, windowsHide: true,
@@ -68,7 +80,7 @@ function verify(home, builtin) {
   if (child.status !== 0 || !output.includes('DSH plugins verified') || /did not activate|incompatible with dsh/i.test(output)) {
     throw new Error('DSH profile verification failed\n' + output)
   }
-  console.log(`DSH ${version} verified five plugins with the ${builtin ? 'built-in' : 'custom'} GitLab provider.`)
+  console.log(`DSH ${version} verified ${packages.length + enabled.length} plugins with the ${builtin ? 'built-in' : 'custom'} GitLab provider.`)
 }
 
 for (const builtin of hasBuiltin ? [false, true] : [false]) {

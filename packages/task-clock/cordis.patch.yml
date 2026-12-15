@@ -1,0 +1,4 @@
+- insert:
+    - id: task-clock
+      name: '@onlyfeng/dsh-task-clock'
+      disabled: true

@@ -1,0 +1,50 @@
+{
+  "name": "@onlyfeng/dsh-session-header",
+  "version": "0.1.0",
+  "description": "Send a session ID only to explicitly selected pi-ai endpoints.",
+  "type": "module",
+  "license": "MIT",
+  "author": "onlyfeng",
+  "homepage": "https://github.com/onlyfeng/dsh-plugins/tree/main/packages/session-header#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/onlyfeng/dsh-plugins.git",
+    "directory": "packages/session-header"
+  },
+  "bugs": {
+    "url": "https://github.com/onlyfeng/dsh-plugins/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "session-header"
+  ],
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "*.js",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "dsh": "0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
+  }
+}
