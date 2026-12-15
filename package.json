@@ -10,6 +10,6 @@
     "market:check": "node scripts/build-market.mjs --check"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-plugin-market-index": "^0.2.1-alpha.4"
+    "@deepseek-ai/dsh-plugin-market-index": "0.3.0-rc.1"
   }
 }

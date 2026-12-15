@@ -12,6 +12,25 @@
 
 已有旧版网页搜索网关的用户可按[迁移说明](packages/web-search-gateway/README.md#从旧包升级)切换。GitLab 评审插件的稳定版本提供只读能力，候选版的讨论写入需要按主机启用。
 
+## DSH 0.3 升级
+
+当前源码的五个包支持 `0.3.0-rc.1`、`0.3.0-rc.2` 和 `0.2.2-rc.5`。市场中的历史版本仍使用各自发布时的兼容范围。升级 CLI 或 Desktop 后，需分别检查各 profile 安装的插件版本。
+
+- DSH 0.3 的「变更请求与工作树」已内置 GitLab。仅使用项目 MR 选择器时可直接搭配内置提供方。需要本仓库的主机白名单和讨论写入控制时，按[提供方切换说明](packages/forge-gitlab/README.md#在-desktop-中使用)操作。
+- `team-coop` 按当前会话和角色提供工具。已有会话切换预设后，新一轮工具列表会随之变化。
+- 搜索网关保留原配置。DSH 判断 `engines.dsh` 时包含预发布版本，`<0.3.0` 也会匹配 `0.3.0-rc.x`。需要排除整个 0.3 系列时使用 `<0.3.0-0`。
+
+### 本机兼容性验证
+
+安装工作区依赖后，可用 npm 版 DSH 的实际 CLI 运行下列命令。第二个命令使用独立的临时目录和回环端口，启动 DSH 并验证五个插件、团队角色、重复导入和 GitLab 提供方选择。测试使用合成数据，无需登录 GitLab 或配置模型密钥。
+
+```sh
+pnpm install --frozen-lockfile
+node scripts/verify-dsh-profile.mjs "$(npm root -g)/@deepseek-ai/dsh"
+```
+
+默认检查工作区源码。把已安装五个插件的 profile 的 `node_modules` 路径作为第二个参数传入，可在相同环境里复验安装包。
+
 ## 发布约定
 
 - 公开包使用 `@onlyfeng/dsh-<功能名>`。市场标题提供中英文，作者为 `onlyfeng`。

@@ -1,0 +1,122 @@
+// Copied into a disposable profile by verify-dsh-profile.mjs. Use the real
+// host services with synthetic review receipts and GitLab responses.
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { createImportCommand } from './node_modules/@onlyfeng/dsh-ocr-team/host.js'
+import { createProjectCommand } from './node_modules/@onlyfeng/dsh-forge-gitlab-project/host.js'
+
+export const name = 'verify-plugins'
+export const inject = [
+  'tools', 'agents', 'agentPresets', 'agentTeams', 'forgePanel', 'forge', 'subagents',
+  'commands', 'web', 'sessions', 'sessionQuery', 'workingDirectory',
+]
+
+export function apply(ctx, { builtin }) {
+  const exit = ctx.get('appExit')
+  ctx.effect(() => ctx.get('appReady').onReady(() => {
+    verify(ctx, builtin).then(() => {
+      console.log('DSH plugins verified')
+      exit(0)
+    }, error => {
+      console.error(error)
+      exit(1)
+    })
+  }))
+}
+
+async function importTwice(ctx, agent, signal) {
+  const runId = 'a'.repeat(64)
+  const snapshot = {
+    instanceId: 'demo', projectId: 5, iid: 8, sourceProjectId: 5, targetProjectId: 5,
+    sourceBranch: 'feature', targetBranch: 'main', headSha: '1'.repeat(40), baseSha: '2'.repeat(40),
+    startSha: '3'.repeat(40), targetTip: '4'.repeat(40), diffVersionId: 7,
+  }
+  const findings = [{
+    fingerprint: 'b'.repeat(64), body: 'Evidence', path: 'lib/file.js', endLine: 1,
+    noteId: 1, discussionId: 'c'.repeat(40),
+  }]
+  const plan = { runId, snapshot, findings }
+  const project = {
+    loadPlan: async () => plan, belongs: candidate => candidate === plan,
+    readCurrent: async () => ({ ...snapshot, state: 'opened', draft: false }),
+  }
+  const command = createImportCommand(ctx, async () => project)
+  for (const [action, created, reused] of [['preview', 0, 0], ['import', 1, 0], ['import', 0, 1]]) {
+    const result = await command.handler({ agent, rawInput: action + ' ' + runId, signal })
+    assert.equal(result.kind, 'success', result.text)
+    const report = JSON.parse(result.text)
+    assert.equal(report.created, created)
+    assert.equal(report.reused, reused)
+  }
+  assert.equal(ctx.agentTeams.listTasks(agent).length, 1)
+}
+
+async function listProject(ctx, agent, signal) {
+  const command = createProjectCommand(ctx, () => async (host, path) => {
+    assert.equal(host, 'forge.example.test')
+    if (path === 'projects/demo%2Fproject') return { id: 7, path_with_namespace: 'demo/project' }
+    assert.ok(path.startsWith('projects/demo%2Fproject/merge_requests?'))
+    return [{ iid: 7, title: 'sample', state: 'opened', target_project_id: 7 }]
+  })
+  const rawInput = 'list 1 project https://forge.example.test/demo/project'
+  const result = await command.handler({ agent, rawInput, signal })
+  assert.equal(result.kind, 'success', result.text)
+  assert.equal(JSON.parse(result.text).items[0].iid, 7)
+}
+
+async function checkPreset(ctx, agent, preset, builtin, signal) {
+  assert.equal(ctx.agentPresets.composedPreset(agent.ctx), preset)
+  const modelSelection = { provider: 'fixture', model: 'example' }
+  const toolSet = await ctx.tools.resolve?.({ agent, signal, modelSelection })
+  const tools = ctx.tools.getAll?.(agent) ?? ctx.tools.definitions(agent, toolSet)
+  const names = tools.map(tool => tool.name)
+  const lead = preset === 'federated-team'
+  for (const name of ['team_cooperate', 'team_allocate', 'team_staffing']) {
+    assert.equal(names.includes(name), lead, name + ' in ' + preset)
+    assert.equal(!!ctx.tools.get(name, agent, toolSet), lead)
+  }
+  for (const name of ['team-hosts', 'team-coop', 'team-allocate', 'team-staff', 'gitlab-project', 'ocr-team']) {
+    assert.ok(ctx.commands.find(agent, name), name)
+  }
+  if (lead) {
+    await ctx.agentTeams.setEnabled(agent, true)
+    for (const line of ['/team-hosts', '/team-staff status', '/team-coop status']) {
+      const { result } = await ctx.commands.execute(agent, line, [], signal)
+      assert.equal(result.kind, 'success', result.text)
+      if (line === '/team-hosts') assert.equal(JSON.parse(result.text).hosts[0].registered, true)
+    }
+    await importTwice(ctx, agent, signal)
+    if (!builtin) await listProject(ctx, agent, signal)
+    const staffing = ctx.tools.get('team_staffing', agent, toolSet)
+    const report = await staffing.execute({ action: 'plan' }, { agent, signal })
+    assert.equal(JSON.parse(report).board.ready, 1)
+  }
+  if (preset === 'federated-observer') {
+    assert.equal(names.includes('write'), false)
+    const calls = [{ type: 'tool-call', id: randomUUID(), name: 'enter_worktree', arguments: '{}' }]
+    const batch = await ctx.tools.execute({ agent, toolSet, signal, calls })
+    assert.equal(batch.results[0].result.isError, true)
+    assert.match(batch.results[0].result.error.message, /observer reads evidence/)
+  }
+}
+
+async function verify(ctx, builtin) {
+  const signal = AbortSignal.timeout(30_000)
+  const url = 'https://forge.example.test/demo/project/-/merge_requests/7'
+  const providers = ctx.web.listProviders().search.map(provider => provider.id)
+  assert.ok(providers.includes('gateway-messages') && providers.includes('gateway-responses'))
+  assert.equal(!!ctx.forge.changeRequestFromUrl(url), !builtin)
+  assert.equal(!!ctx.forge.changeRequestFromUrl(url.replace('forge.example.test', 'gitlab.com')), builtin)
+  for (const preset of ['federated-team', 'federated-worker', 'federated-observer', 'standard']) {
+    const handle = await ctx.agents.create({
+      sessionId: randomUUID(),
+      meta: { cwd: process.cwd(), agentPreset: preset },
+      setup: async agentCtx => { await ctx.agentPresets.mount(agentCtx, preset) },
+    })
+    try {
+      await checkPreset(ctx, handle.agent, preset, builtin, signal)
+    } finally {
+      await handle.dispose()
+    }
+  }
+}

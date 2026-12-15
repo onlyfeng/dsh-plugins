@@ -4,7 +4,7 @@
 
 ## 安装和使用
 
-适用于 DSH Desktop `0.2.2-rc.5`。先启用「变更请求与工作树」并配置可识别自建实例的 GitLab forge provider。本机 `glab` 需要已登录并拥有项目读取权限。在 Desktop 插件市场选择 `@onlyfeng/dsh-forge-gitlab-project` 的稳定版本，核对 Git 来源后安装并启用。
+适用于 DSH Desktop `0.2.2-rc.5`、`0.3.0-rc.1` 和 `0.3.0-rc.2`。先启用「变更请求与工作树」并配置可识别自建实例的 GitLab 提供方。DSH 0.3 可直接使用内置 GitLab，或切换到本仓库的 GitLab 评审插件。同一 profile 只能使用一个 GitLab 提供方。本机 `glab` 需要已登录并拥有项目读取权限。
 
 1. 在目标 GitLab 检出下的会话中打开右侧栏的「项目开放 MR」。
 2. 按更新时间翻页查看开放 MR。每页最多 25 条，最多读取 20 页。需要查看最新状态时点刷新。

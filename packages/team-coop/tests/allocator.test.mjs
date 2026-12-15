@@ -117,6 +117,30 @@ function fixture() {
   return { ctx, agent, tasks, roster, calls, control, open, exec, run, policy }
 }
 
+test('0.3 uses the owning ToolStep and the continuable spawn provider for nested dispatch', async () => {
+  const f = fixture(), allocator = f.open()
+  const definitions = new Set(f.exec.toolSet.view(f.agent).values())
+  delete f.exec.toolSet
+  f.ctx.subagents.getProvider = name => ({ name, continuable: true, capabilities: { agentOptions: true } })
+  try {
+    for (const step of [
+      { agent: {}, declares: () => true },
+      { agent: f.agent, declares: () => false },
+      null,
+    ]) {
+      f.exec.toolStep = step
+      await assert.rejects(f.run(allocator), /current step does not admit/)
+    }
+    assert.equal(f.calls.length, 0)
+    f.exec.toolStep = { agent: f.agent, declares: definition => definitions.has(definition) }
+    assert.equal((await f.run(allocator)).results[0].status, 'queued')
+    assert.equal(f.calls[0].toolStep, f.exec.toolStep)
+    assert.equal(Object.hasOwn(f.calls[0], 'toolSet'), false)
+  } finally {
+    allocator.close()
+  }
+})
+
 test('native tool batch inherits admitted set and signal; simultaneous imports dispatch each revision once', async () => {
   const f = fixture(),
     a = f.open()

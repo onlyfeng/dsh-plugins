@@ -1,0 +1,81 @@
+// Opt-in integration test. Run with Node and an installed npm DSH CLI.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const packages = ['forge-gitlab', 'forge-gitlab-project', 'ocr-team', 'team-coop', 'web-search-gateway']
+const install = process.argv[2] ?? process.env.DSH_INSTALL_DIR
+if (!install) throw new Error('Pass the directory of the installed npm @deepseek-ai/dsh package.')
+const cli = resolve(install, 'lib/bin.js')
+const require = createRequire(cli)
+const { name, version } = require('../package.json')
+assert.equal(name, '@deepseek-ai/dsh')
+const forge = '@deepseek-ai/dsh-experimental-forge-bundle'
+const forgeDir = dirname(require.resolve(forge + '/package.json'))
+const hasBuiltin = readFileSync(join(forgeDir, 'cordis.patch.yml'), 'utf8').includes('@deepseek-ai/dsh-forge-gitlab')
+const installedModules = process.argv[3] && resolve(process.argv[3])
+
+function verify(home, builtin) {
+  const profile = join(home, 'profiles', 'smoke')
+  const cwd = join(home, 'checkout')
+  for (const dir of [join(profile, 'node_modules', '@onlyfeng'), cwd, join(home, 'reports'), join(home, 'glab')]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  const dependencies = {}
+  for (const key of packages) {
+    const name = '@onlyfeng/dsh-' + key
+    const from = installedModules ? join(installedModules, name) : join(root, 'packages', key)
+    const manifest = JSON.parse(readFileSync(join(from, 'package.json'), 'utf8'))
+    assert.equal(manifest.name, name)
+    symlinkSync(from, join(profile, 'node_modules', name), 'junction')
+    dependencies[name] = 'link:' + from.replaceAll('\\', '/')
+  }
+  const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', forge, ...Object.keys(dependencies)]
+  const manifest = { name: 'dsh-profile-smoke', private: true, dependencies, dsh: { profile: { bundles } } }
+  const patch = [
+    ...(!builtin && hasBuiltin ? [{ id: 'forge-gitlab', disabled: true }] : []),
+    { id: 'forge-gitlab-reader', config: { hosts: ['forge.example.test'] } },
+    { id: 'web-search-gateway', disabled: false, config: {
+      baseURL: 'https://gateway.example.test/v1', apiKeyEnv: 'DSH_SEARCH_FIXTURE_KEY',
+    } },
+    { id: 'ocr-team', config: { projects: [{
+      projectKey: 'sample', instanceId: 'test', checkoutRoot: cwd, reportsRoot: join(home, 'reports'),
+      gitlab: { host: 'forge.example.test', projectId: 7, projectPath: 'demo/project' },
+    }] } },
+    { insert: [{ id: 'verify-plugins', name: './probe.mjs', config: { builtin } }] },
+  ]
+  writeFileSync(join(profile, 'package.json'), JSON.stringify(manifest))
+  writeFileSync(join(profile, 'cordis.yml'), '[]\n')
+  writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
+  copyFileSync(join(root, 'scripts/fixtures/dsh-profile-probe.mjs'), join(profile, 'probe.mjs'))
+  const env = {
+    ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1', GLAB_CONFIG_DIR: join(home, 'glab'),
+  }
+  for (const key of Object.keys(env)) {
+    if (/TOKEN|SECRET|PASSWORD|API_KEY|^DSH_SEARCH_FIXTURE_KEY$/i.test(key)) delete env[key]
+  }
+  const child = spawnSync(process.execPath, [cli, '--profile', 'smoke', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
+    env, cwd, encoding: 'utf8', timeout: 60_000, windowsHide: true,
+  })
+  if (child.error) throw child.error
+  // The Web app prints a one-use access URL at startup. Keep it out of diagnostics.
+  const output = (child.stdout + '\n' + child.stderr).replace(/token=[^\s]+/g, 'token=redacted')
+  if (child.status !== 0 || !output.includes('DSH plugins verified') || /did not activate|incompatible with dsh/i.test(output)) {
+    throw new Error('DSH profile verification failed\n' + output)
+  }
+  console.log(`DSH ${version} verified five plugins with the ${builtin ? 'built-in' : 'custom'} GitLab provider.`)
+}
+
+for (const builtin of hasBuiltin ? [false, true] : [false]) {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-plugins-'))
+  try {
+    verify(home, builtin)
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 3 })
+  }
+}

@@ -1,5 +1,7 @@
 # 网页搜索网关
 
+已验证 DSH `0.2.2-rc.5`、`0.3.0-rc.1` 和 `0.3.0-rc.2`。0.3 在会话创建、模型切换或凭据变化时检查搜索服务是否可用。如果工具列表没有 `web_search`，请核对当前会话选择的搜索提供方及其 `apiKeyEnv` 对应的凭据。
+
 `@onlyfeng/dsh-web-search-gateway` 从 `0.2.0` 起使用带命名空间的包名。公开仓库已于 2026-11-21 以干净历史重建，旧版本及其固定提交不再提供；升级时保留现有网关配置与搜索 provider 即可。
 
 `ctx.web` 的网关搜索 provider：让 dsh 的 `web_search` 走**模型网关自己的服务端搜索工具**（OpenAI Responses 的 `web_search`、Anthropic Messages 的 `web_search_20250305`），而不是 DeepSeek 的 Search API。许多自建/第三方网关只代理 `/messages`、`/responses` 这类聊天端点，没有 DeepSeek 专属的 `/v1/tools/search` 路由。
@@ -57,6 +59,8 @@ dsh 自带的两个 search provider 都有各自前提，网关没满足时就�
 在新包已接管该行后运行一次 `web_search`，确认当前 provider 返回摘要和来源，再移除旧包。切换失败时停用新包，重新启用备份记录中的旧版，并复查同一个 provider。若切换失败，按备份恢复原组合包；重建后不再提供旧版本固定提交。插件管理器提示需要重启时，在重启后复查实际搜索结果。
 
 ## 安装
+
+从 `0.2.3` 起，网关直接声明运行时依赖 `@deepseek-ai/schemastery`。在只安装网关的 TUI 或 Web profile 里，使用 DSH 的插件管理器安装即可。
 
 在插件市场添加 `https://onlyfeng.github.io/dsh-plugins/market.json` 后，选择「网页搜索网关」，在确认框核对仓库、版本、提交和子目录。通过 CLI 安装时，将 `<sha>` 换成市场列出的完整 Git 提交。
 

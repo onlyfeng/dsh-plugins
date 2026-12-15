@@ -229,7 +229,7 @@ export function createAllocator(ctx, { staffing, getPolicy = () => ({}), stateFi
   }
   async function execute(options, exec) {
     validate(options)
-    const { agent, signal, toolSet } = exec
+    const { agent, signal, toolSet, toolStep } = exec
     guard(agent, signal)
     return serialize(agent.id, async () => {
       guard(agent, signal)
@@ -339,7 +339,7 @@ export function createAllocator(ctx, { staffing, getPolicy = () => ({}), stateFi
             choice,
             step.role,
             options.tier,
-            toolSet,
+            toolStep === undefined ? toolSet : toolStep,
             requestedModel,
           )
         guard(agent, signal)
@@ -473,7 +473,7 @@ export function createAllocator(ctx, { staffing, getPolicy = () => ({}), stateFi
           batch = await ctx.tools.execute({
             agent,
             signal,
-            toolSet,
+            ...(toolStep === undefined ? { toolSet } : { toolStep }),
             calls: [{ type: 'tool-call', id: callId, name: toolName, arguments: JSON.stringify(args) }],
           })
         } catch {

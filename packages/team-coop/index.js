@@ -20,6 +20,26 @@ export const inject = [
 ]
 export const Config = z.object({ siteFile: z.string().default('') })
 
+// DSH 0.3 ignores register(tool, { when }). Use the registry's viewing
+// Agent on every lookup so live preset changes need no cached membership.
+function registerTools(tools, features) {
+  if (typeof tools.include !== 'function') {
+    for (const { tool, when } of features) tools.register(tool, { when })
+    return
+  }
+  // The unscoped catalog must include all names for inherited restrictions.
+  const visible = (feature, agent) => agent === undefined || feature.when({ agent }) === true
+  tools.include({
+    get(name, agent) {
+      const feature = features.find(entry => entry.tool.name === name)
+      return feature && visible(feature, agent) ? feature.tool : undefined
+    },
+    getAll(agent) {
+      return features.filter(feature => visible(feature, agent)).map(feature => feature.tool)
+    },
+  })
+}
+
 export async function apply(ctx, { siteFile = '' } = {}) {
   const site = siteFile ? await loadSite(siteFile) : undefined
   const store = site ? openStore(site.stateFile) : undefined
@@ -39,9 +59,10 @@ export async function apply(ctx, { siteFile = '' } = {}) {
   })
   const allocation = createAllocator(ctx, { staffing, getPolicy, stateFile: site?.stateFile ?? ':memory:' })
   ctx.effect(() => () => allocation.close(), 'team-coop: close allocation journal')
-  for (const feature of [cooperation, staffing, allocation]) {
+  const features = [cooperation, staffing, allocation]
+  registerTools(ctx.tools, features)
+  for (const feature of features) {
     ctx.commands.register(feature.command)
-    ctx.tools.register(feature.tool, { when: feature.when })
     if (feature.prompt) ctx.systemPrompt.context(feature.prompt)
   }
   ctx.commands.register({
