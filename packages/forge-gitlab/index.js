@@ -16,7 +16,7 @@ export const Config = z.object({
   maxThreads: z.number().step(1).min(1).max(1000).default(100),
 })
 
-/** rc.3 forge lookup key. The integration smoke checks this against the installed registry. */
+/** The integration smoke checks this key against the installed Forge registry. */
 export function changeRequestKey({ repository: { forge, host, owner, name }, number }) {
   return `${forge}:${host}/${owner}/${name}#${number}`.toLowerCase()
 }
@@ -26,6 +26,15 @@ export function apply(ctx, config) {
   if (!config.glabCommand.trim()) throw new Error('glabCommand must identify the GitLab CLI')
   const writeHosts = config.discussionWriteHosts.length ? normalizeHosts(config.discussionWriteHosts) : []
   if (writeHosts.some(host => !hosts.includes(host))) throw new Error('discussionWriteHosts must be a subset of hosts')
+  // DSH 0.3 ships its own GitLab provider. Only the owner of a registration
+  // can replace it. Never silently change another provider's host or write policy.
+  // Loader can start this row before the built-in provider registers.
+  const rows = ctx.get?.('loader')?.entries?.() ?? []
+  if (ctx.forge.describe?.('gitlab') ||
+      Array.from(rows).some(row => row.options.name === '@deepseek-ai/dsh-forge-gitlab' && !row.disabled)) {
+    ctx.logger.warn('Another GitLab provider is enabled. The GitLab reader and its host and discussion settings are inactive. To use this reader, disable the other GitLab provider and restart DSH.')
+    return
+  }
   const { get, getDiffStats } = createGitLabReads({ ...config, hosts })
   let permissions, writeReview
   if (writeHosts.length) {

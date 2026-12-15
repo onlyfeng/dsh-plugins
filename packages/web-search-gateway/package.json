@@ -1,6 +1,6 @@
 {
   "name": "@onlyfeng/dsh-web-search-gateway",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "ctx.web search providers that run an OpenAI Responses or Anthropic Messages gateway's own server-side web_search tool",
   "type": "module",
   "license": "MIT",
@@ -37,14 +37,14 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": "0.2.2-rc.5 || >=0.2.0 <0.3.0"
+    "dsh": "0.2.2-rc.5 || >=0.2.0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
   },
-  "peerDependencies": {
-    "@deepseek-ai/schemastery": "~3.19.0"
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
   }
 }

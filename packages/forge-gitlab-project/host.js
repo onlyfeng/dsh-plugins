@@ -97,7 +97,12 @@ export function createProjectCommand(ctx, getForHost, lifetime = new AbortContro
         check(!initial.done, 'The checkout is unavailable.')
         let lease = leases.get(session)
         const projectUrl = action.kind === 'track' ? lease?.projectUrl : action.projectUrl
-        if (!projectUrl) await ctx.forgePanel.refresh(session, signal)
+        // The 0.3 review page changed only refresh to take a session ID.
+        // follow and track still require the live Session object.
+        if (!projectUrl) {
+          const target = typeof ctx.forgePanel.reviewLists === 'function' ? session.id : session
+          await ctx.forgePanel.refresh(target, signal)
+        }
         signal.throwIfAborted()
         const selected = select(ctx, await firstState(ctx.forgePanel, session, signal, !projectUrl), session, projectUrl)
         const { repo, projectPath, key } = selected

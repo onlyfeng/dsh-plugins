@@ -15,7 +15,7 @@ const pos = (fields = {}) => ({ ...refs, position_type: 'text', old_path: 'a.js'
 const note = (fields = {}) => ({ id: 11, system: false, body: 'Markdown & <b>raw</b>', created_at: now, ...fields })
 const discussion = (id, position = pos(), fields = {}) => ({ id, individual_note: false, notes: [note({ position })], ...fields })
 const anchor = (commit, startLine, endLine = startLine) => ({ commit, startLine, endLine })
-const empty = { headSha: head, threads: [], truncated: false, pendingReview: null, viewer: null, viewerCanReview: false }
+const empty = { headSha: head, threads: [], truncated: false, pendingReview: null, viewer: null, viewerCanReview: false, reviewEvents: [] }
 
 // Strict scripted GETs assert host, encoded path, page order, format and signal identity.
 async function script(steps, options = {}) {

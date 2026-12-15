@@ -22,16 +22,22 @@ const disposeWeb = ctx.effect(() => {
   web = new WebRuntime(ctx, { searchProvider: { get: () => selection.value }, fetchProvider: { get: () => undefined } })
 })
 const disposers = []
+let configured = true
+delete process.env.DSH_SEARCH_FIXTURE_KEY
 plugin.apply({
-  get: () => ({ resolve: async () => ({ value: 'dummy' }) }),
+  get: () => ({ resolve: async () => ({ value: 'dummy' }), describe: async () => ({ configured }) }),
   effect: fn => disposers.push(fn()), web,
-}, plugin.Config({ baseURL: 'https://gateway.example.test/api/v1' }))
-let tool
+}, plugin.Config({ baseURL: 'https://gateway.example.test/api/v1', apiKeyEnv: 'DSH_SEARCH_FIXTURE_KEY' }))
+const agent = { model: { current: () => undefined }, session: { requestContext: () => undefined } }
+let tool, registry, created
 applyWebSearchTool({
   web,
+  agents: { list: () => [] },
+  effect: fn => disposers.push(fn()),
+  on(name, listener) { if (name === 'agent/created') created = listener },
   systemPrompt: { section() {}, getSectionOrder() { return 0 } },
-  tools: { register(value) { tool = value } },
-}, 10, 10, 800, 30000, true)
+  tools: { register(value) { tool = value }, include(value) { registry = value } },
+}, 10, 10, 800, 30000, () => true)
 const originalFetch = globalThis.fetch
 try {
   globalThis.fetch = async url => new Response(JSON.stringify(url.endsWith('/messages')
@@ -41,16 +47,28 @@ try {
     ] }] }))
   for (const provider of ['gateway-messages', 'gateway-responses']) {
     selection.value = provider
+    if (registry) {
+      configured = false
+      await created({ agent })
+      assert.equal(registry.get('web_search', agent), undefined)
+      configured = true
+      await created({ agent })
+      tool = registry.get('web_search', agent)
+    }
+    assert.equal(tool.name, 'web_search')
     for (const queries of [['one query'], ['one query', 'another query']]) {
-      const output = await tool.execute({ queries }, { signal: new AbortController().signal })
+      const output = await tool.execute({ queries }, { signal: new AbortController().signal, agent })
       assert.equal(typeof output.truncated, 'boolean')
+      assert.match(output.content, /Retrieved answer/)
+      if (provider === 'gateway-responses') assert.equal(output.sources[0].url, 'https://example.test/page')
       assert.deepStrictEqual(JSON.parse(JSON.stringify(output)), output)
       console.log(`${provider}: ${queries.length} query/queries passed installed tool output checks`)
     }
   }
 } finally {
   globalThis.fetch = originalFetch
-  for (const dispose of disposers) dispose()
+  for (const dispose of disposers.reverse()) await dispose()
   assert.equal(web.listProviders().search.length, 0)
   await disposeWeb()
+  await ctx.fiber.dispose()
 }

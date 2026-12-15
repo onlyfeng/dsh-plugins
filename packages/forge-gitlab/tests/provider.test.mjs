@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { createGitLabProvider } from '../provider.js'
+import { apply, Config } from '../index.js'
 const host = 'forge.example.test'
 const repository = { forge: 'gitlab', host, owner: 'lab/sub', name: 'sample' }
 const ref = { repository, number: 8 }
@@ -31,6 +32,32 @@ function exampleDiff({ mr = current, detail = version, after = mr } = {}) {
   })
 }
 
+test('describes the provider and yields to a registered GitLab provider without disclosing its settings', () => {
+  const p = adapter(assert.fail)
+  assert.deepEqual(p.hosts, [host])
+  assert.equal(p.label, 'GitLab')
+  assert.equal(p.changeRequestNoun, 'merge-request')
+  const warnings = []
+  apply({
+    forge: { describe: name => name === 'gitlab' ? p : undefined, register: assert.fail },
+    logger: { warn: text => warnings.push(text) },
+  }, Config({ hosts: [host], discussionWriteHosts: [host] }))
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /inactive/)
+  assert.equal(warnings[0].includes(host), false)
+})
+test('an enabled built-in row takes precedence even if the Loader starts this package first', () => {
+  for (const disabled of [false, true]) {
+    const rows = [{ options: { name: '@deepseek-ai/dsh-forge-gitlab' }, disabled }]
+    let active = false
+    apply({
+      get: key => key === 'loader' ? { entries: () => rows.values() } : undefined,
+      forge: { describe: () => undefined, register: () => { active = true } },
+      logger: { warn() {} },
+    }, Config({}))
+    assert.equal(active, disabled)
+  }
+})
 test('maps nested project remotes and MR links to the same canonical ref', () => {
   const p = adapter(assert.fail)
   for (const remote of [`https://${host}/lab/sub/sample.git`, `git@${host}:lab/sub/sample.git`, `ssh://git@${host}:2222/lab/sub/sample.git`]) assert.deepEqual(p.repositoryFromRemote(remote), repository)
@@ -106,7 +133,7 @@ test('fileText verifies bytes and escapes paths in requests and web links', asyn
 })
 test('readiness categorizes authentication and transport failures', async () => {
   const p = adapter(async (h, path) => { assert.equal(h, host); assert.equal(path, 'user'); return { id: 7, username: 'reader' } })
-  assert.deepEqual(await p.readiness(host, signal), { state: 'ready', message: null })
+  assert.deepEqual(await p.readiness(host, signal), { state: 'ready', message: null, signIn: null })
   for (const code of ['unauthenticated', 'unavailable', 'not-found']) {
     const other = adapter(async () => { throw Object.assign(Error('Synthetic transport error.'), { code }) })
     assert.equal((await other.readiness(host, signal)).state, code === 'unauthenticated' ? code : 'unavailable')

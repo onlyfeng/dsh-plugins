@@ -12,6 +12,8 @@ function setup() {
   const ctx = { agents: { get: id => ({ session: sessions.find(s => s.id === id) }) }, workingDirectory: { get: () => f.dir },
     forgePanel: { async *follow() { yield structuredClone(state) }, async refresh() {}, async track(session, url) { tracks.push({ id: session.id, url }); state.changeRequests.push({ url }) } },
     forge: { repositoryFromRemote: () => f.registered ? { ...repo } : undefined, changeRequestFromUrl: url => ({ repository: { ...repo }, number: Number(url.split('/').at(-1)) }) } }
+  f.panel = ctx.forgePanel
+  f.sessions = sessions
   const definition = createProjectCommand(ctx, host => async (h, path, signal) => {
     assert.equal(h, host); assert.equal(host, repo.host); signal.throwIfAborted(); calls.push(path)
     if (path === prefix) return { id: 7, path_with_namespace: f.path }
@@ -22,6 +24,19 @@ function setup() {
   return f
 }
 async function success(promise) { const result = await promise; assert.equal(result.kind, 'success', result.text); return JSON.parse(result.text) }
+
+test('refresh targets the session ID on 0.3 and the live session on 0.2, including before track', async () => {
+  for (const modern of [true, false]) {
+    const f = setup(), targets = []
+    if (modern) f.panel.reviewLists = assert.fail
+    f.panel.refresh = async target => { targets.push(target) }
+    const { scope } = await success(f.run('list', 1))
+    await success(f.run(`track ${scope} 14`, 1))
+    assert.equal(targets.length, 2)
+    for (const target of targets) assert.equal(target, modern ? 's2' : f.sessions[1])
+    assert.equal(f.tracks[0].id, 's2')
+  }
+})
 
 test('lists open target-project MRs from any source and binds canonical URLs', async () => {
   const f = setup(); f.rows.push({ ...fork, iid: 15, state: 'closed' }, { ...fork, iid: 16, target_project_id: 100 }, fork)

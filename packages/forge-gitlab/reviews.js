@@ -172,7 +172,7 @@ export function createReadReview({ get, maxThreads = 100, permissions }) {
       }
       const after = await read(mr)
       if (!checkHead(after, head) || !sameDiff(before.diff_refs, after.diff_refs)) return stale()
-      return { headSha, threads, truncated, pendingReview: null, viewer: null, viewerCanReview: false }
+      return { headSha, threads, truncated, pendingReview: null, viewer: null, viewerCanReview: false, reviewEvents: [] }
     } catch (error) {
       signal.throwIfAborted()
       if (failureCodes.has(error?.code)) return { code: error.code, message: error.message }

@@ -32,7 +32,7 @@ async function originalTasks(ctx, agent, runId, requests, signal) {
     if (match?.[1] !== runId) continue
     const source = expected.get(match[2])
     if (!source) continue
-    // rc.5 records the original task, but does not record the creator. A marker alone
+    // The task event records the original task but omits the creator. A marker alone
     // does not establish which work was imported. Rebuild the original task from the receipt.
     const sameRequest = request => task.subject === request.subject.trim() && task.description.trimEnd() === request.description.trimEnd()
       && Array.isArray(task.writeScopes) && task.writeScopes.length === request.writeScopes.length

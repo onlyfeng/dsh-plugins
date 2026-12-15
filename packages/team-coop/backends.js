@@ -93,7 +93,7 @@ export function resolveBackend(
   choice = 'dsh',
   role,
   tier,
-  toolSet,
+  step,
   requestedModel,
 ) {
   if (!root || typeof choice !== 'string' || !registry || !Object.hasOwn(registry, choice))
@@ -116,16 +116,18 @@ export function resolveBackend(
   const definition = ctx.tools.get(tool, root)
   if (!definition || definition.name !== tool)
     fail(`Enable ${tool} for the selected Lead before allocating this task.`)
-  if (
-    toolSet !== undefined &&
-    (!toolSet || typeof toolSet.view !== 'function' || toolSet.view(root).get(tool) !== definition)
-  )
-    fail(`The current step does not admit ${tool}. Refresh the available tools.`)
+  if (step !== undefined) {
+    // Both contracts admit the exact definition, never a replacement with the same name.
+    const admitted = typeof step?.declares === 'function'
+      ? step.agent === root && step.declares(definition) === true
+      : typeof step?.view === 'function' && step.view(root).get(tool) === definition
+    if (!admitted) fail(`The current step does not admit ${tool}. Refresh the available tools.`)
+  }
   const params = definition.parameters?.properties ?? definition.parameters
   const hasString = (k) => Object.hasOwn(params ?? {}, k) && params[k]?.type === 'string'
   if (!['prompt', 'description', 'name'].every(hasString))
     fail(`The registered ${tool} tool must implement the native delegation arguments.`)
-  const oneShot = typeof backend.prepareContinuable !== 'function'
+  const oneShot = backend.continuable !== true && typeof backend.prepareContinuable !== 'function'
   const official =
     Object.hasOwn(builtins, choice) || Object.values(builtins).some((x) => x.provider === provider)
   const callTime =

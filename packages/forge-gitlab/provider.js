@@ -37,6 +37,9 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
   }
   return {
     forge: 'gitlab',
+    hosts: [...allowed],
+    label: 'GitLab',
+    changeRequestNoun: 'merge-request',
     repositoryFromRemote: url => repositoryFromRemote(url, allowed),
     changeRequestFromUrl: url => changeRequestFromUrl(url, allowed),
     changeRequestUrl(ref) { refGuard(ref); return mrUrl(ref) },
@@ -45,9 +48,9 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
         requireValue(allowed.has(host))
         const user = await get(host, 'user', signal)
         requireValue(positive(user?.id))
-        return { state: 'ready', message: null }
+        return { state: 'ready', message: null, signIn: null }
       })
-      return result.state ? result : { state: result.code === 'unauthenticated' ? result.code : 'unavailable', message: result.message }
+      return result.state ? result : { state: result.code === 'unauthenticated' ? result.code : 'unavailable', message: result.message, signIn: null }
     },
     async fetch(refs, signal) {
       const results = new Map()
