@@ -11,10 +11,10 @@ export const inject = [
   'commands', 'web', 'sessions', 'sessionQuery', 'workingDirectory',
 ]
 
-export function apply(ctx, { builtin }) {
+export function apply(ctx, { builtin, enabled = [] }) {
   const exit = ctx.get('appExit')
   ctx.effect(() => ctx.get('appReady').onReady(() => {
-    verify(ctx, builtin).then(() => {
+    verify(ctx, builtin, enabled).then(() => {
       console.log('DSH plugins verified')
       exit(0)
     }, error => {
@@ -100,7 +100,12 @@ async function checkPreset(ctx, agent, preset, builtin, signal) {
   }
 }
 
-async function verify(ctx, builtin) {
+async function verify(ctx, builtin, enabled) {
+  if (enabled.includes('session-header')) {
+    const request = { provider: 'fixture', baseURL: 'https://models.example.test/api', sessionId: 'example' }
+    const headers = new Headers()
+    assert.equal(ctx.waterfall('llm-pi-ai/request-headers', request, headers, () => headers).get('x-session-id'), 'example')
+  }
   const signal = AbortSignal.timeout(30_000)
   const url = 'https://forge.example.test/demo/project/-/merge_requests/7'
   const providers = ctx.web.listProviders().search.map(provider => provider.id)
@@ -115,6 +120,15 @@ async function verify(ctx, builtin) {
     })
     try {
       await checkPreset(ctx, handle.agent, preset, builtin, signal)
+      if (preset === 'standard') {
+        if (enabled.includes('image-generate')) assert.ok(ctx.tools.get('image_generate', handle.agent))
+        if (enabled.includes('task-clock')) {
+          assert.equal(ctx.tools.get('task_clock_now', handle.agent), undefined)
+          const selected = { model: { current: () => ({ provider: 'fixture', model: 'long-task' }) } }
+          assert.ok(ctx.tools.get('task_clock_now', selected))
+          assert.ok(ctx.tools.get('task_clock_sleep', selected))
+        }
+      }
     } finally {
       await handle.dispose()
     }
