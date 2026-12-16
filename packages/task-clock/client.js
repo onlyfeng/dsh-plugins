@@ -1,0 +1,215 @@
+// The DSH module loader supplies the same React instance as the Plugins page.
+window.__ModuleLoader__.load({
+  id: '@onlyfeng/dsh-task-clock',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const ns = 'taskClock'
+    const zh = {
+      title: 'Astra 持续模式', refresh: '重新检测', loading: '正在读取可用模型…',
+      provider: '提供方', model: '模型', auto: '自动 · 所有兼容的提供方和模型',
+      fixed: '只为所选模型添加 Persistent 档。其他模型的普通档位不受影响。',
+      hint: '在会话中选择下列模型和 Persistent 档即可使用。不会更改默认模型。',
+      save: '保存选择', saving: '正在保存…', saved: '已保存', reset: '撤销更改',
+      unavailable: '请先启用任务时钟插件。', readOnly: '当前配置只读。',
+      missing: '选择的模型当前不可用。请检查凭据，或改选其他模型。',
+      empty: '未找到可用的 Astra 模型。请先在「设置 → 模型」添加 Responses 提供方，配置模型和凭据，再重新检测。',
+      error: '无法读取模型目录，请重新检测。', conflict: '保存失败或配置已更新，请重新检测后再试。',
+      generic: '正在使用通用时钟，已保留原有配置。',
+      inactive: 'Astra 持续模式已关闭。', enable: '启用自动检测',
+      incomplete: '指定的提供方或模型为空。请恢复自动检测后重新选择。', restore: '恢复自动检测',
+      active: '已注册', available: '可选择', protocol: '需要 Responses 协议', role: '需要 developer 消息',
+      medium: '需要 medium → medium 映射', unknown: '未通过本机检查',
+      scope: '本机检查只读取模型目录和配置。网关还需接受 disabled 档和工具调用。',
+      pending: '配置已变化，请撤销更改后重新选择。', partial: '部分提供方未能加载，请检查模型设置。',
+    }
+    const en = {
+      title: 'Astra Persistent', refresh: 'Check again', loading: 'Reading available models…',
+      provider: 'Provider', model: 'Model', auto: 'Automatic · All compatible providers and models',
+      fixed: 'Offer Persistent only for the selected model. Fixed efforts remain available.',
+      hint: 'Choose a listed model and Persistent in your conversation. Your default model stays unchanged.',
+      save: 'Save selection', saving: 'Saving…', saved: 'Saved', reset: 'Discard changes',
+      unavailable: 'Enable the task clock plugin first.', readOnly: 'These settings are read-only.',
+      missing: 'The selected model is unavailable. Check the credential or choose another model.',
+      empty: 'No Astra models are available. Add a Responses provider, model and credential in Settings → Models, then check again.',
+      error: 'Could not read the model catalog. Please check again.', conflict: 'The write failed or the settings changed. Refresh and try again.',
+      generic: 'The existing generic clock is still configured.',
+      inactive: 'Astra Persistent is off.', enable: 'Enable automatic detection',
+      incomplete: 'The saved provider or model is missing. Restore automatic detection to select again.', restore: 'Restore automatic detection',
+      active: 'Registered', available: 'Available', protocol: 'Requires Responses', role: 'Requires developer messages',
+      medium: 'Requires medium → medium', unknown: 'Local check failed',
+      scope: 'Checks use local model metadata. The gateway must also accept disabled effort and tool calls.',
+      pending: 'Settings changed. Discard your edits and select again.', partial: 'Some providers could not load. Check your model settings.',
+    }
+
+    const selectable = row => row.status === 'active' || row.status === 'available'
+    const current = value => value.astraClock ?? (value.provider == null && value.model == null ? 'auto' : 'off')
+    // Only an effort returned by the actual model catalog counts as registered.
+    // Match by both provider and model. An unrelated failure on the same
+    // provider must not hide a serviceable model.
+    function candidates(catalog, checks, value) {
+      const routes = new Map(checks.map(row => [JSON.stringify([row.provider, row.model]), row.status]))
+      const rows = []
+      for (const group of catalog.groups) {
+        if (group.id === value.legacyProvider) continue
+        for (const model of group.models) {
+          let status = routes.get(JSON.stringify([group.id, model.id]))
+          if (!status) continue
+          const has = id => model.reasoning?.efforts?.some(level => level.id === id)
+          if (status === 'available') {
+            if (!has('medium')) status = 'medium'
+            else if (has('persistent')) status = 'active'
+            else if (current(value) !== 'local' || (group.id === value.provider && model.id === value.model)) status = 'unknown'
+          }
+          rows.push({ provider: group.id, name: group.name, model: model.id, status })
+        }
+      }
+      return rows
+    }
+
+    function operations(target, value) {
+      const set = (key, v) => ({ op: 'set', path: [key], value: v })
+      if (!target.provider) return [set('astraClock', 'auto')]
+      const ops = [set('astraClock', 'local'), set('provider', target.provider), set('model', target.model),
+        set('useModelDefault', true)]
+      if (value.legacyProvider && !value.legacyModel && value.model) ops.push(set('legacyModel', value.model))
+      return ops
+    }
+
+    async function readChecks() {
+      const result = await window.fetch('api/onlyfeng.task-clock.models', { cache: 'no-store', mode: 'same-origin' })
+      if (!result.ok) throw new Error('catalog')
+      return result.json()
+    }
+
+    function connect(ctx, inspect = readChecks) {
+      const form = ctx.configForms.get('task-clock')
+      async function list(value) {
+        const [catalog, checks] = await Promise.all([ctx.remote.models.catalog(), inspect()])
+        if (!catalog.ok) throw new Error('catalog')
+        return {
+          rows: candidates(catalog.value, checks, value),
+          partial: !!catalog.value.failures?.length,
+        }
+      }
+      return {
+        list,
+        snapshot: () => form.getSnapshot(),
+        subscribe: listener => form.subscribe(listener),
+        async save(target, state) {
+          // The clock revision does not cover provider edits in another window.
+          if (target.provider) {
+            const { rows } = await list(state.value)
+            if (!rows.some(row => selectable(row) && row.provider === target.provider && row.model === target.model)) return false
+          }
+          return form.mutate(operations(target, state.value), state.revision)
+        },
+      }
+    }
+
+    const line = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }
+    const split = { ...line, justifyContent: 'space-between' }
+    const muted = { fontSize: 13, color: 'var(--dsw-alias-label-secondary, inherit)', lineHeight: 1.55 }
+    const control = { minWidth: 0, minHeight: 34, padding: '6px 10px', borderRadius: 8, fontSize: 13,
+      color: 'inherit', backgroundColor: 'var(--dsw-alias-bg-primary, Canvas)', border: '1px solid color-mix(in srgb, currentColor 18%, transparent)' }
+    function button(label, onClick, disabled, primary = false) {
+      const style = { ...control, cursor: disabled ? 'default' : 'pointer', opacity: disabled ? 0.55 : 1,
+        ...(primary ? { color: '#fff', backgroundColor: '#315bd6', borderColor: 'transparent' } : {}) }
+      return h('button', { type: 'button', disabled, style, onClick }, label)
+    }
+    function field(label, value, choices, onChange, disabled) {
+      return h('label', { style: { display: 'grid', flex: '1 1 210px', minWidth: 0, gap: 6 } },
+        h('span', { style: muted }, label),
+        h('select', { value, disabled, style: { ...control, width: '100%' }, onChange: e => onChange(e.target.value) },
+          ...choices.map(([key, text]) => h('option', { key, value: key }, text))))
+    }
+    function Page({ t, clock }) {
+      const state = React.useSyncExternalStore(clock.subscribe, clock.snapshot)
+      const [draft, setDraft] = React.useState(null)
+      const [info, setInfo] = React.useState(null)
+      const [message, notify] = React.useState('')
+      const [saving, setSaving] = React.useState(false)
+      const [generation, reload] = React.useReducer(n => n + 1, 0)
+      const value = state.value ?? {}
+      const mode = current(value)
+      // An incomplete local route cannot start the compatibility endpoint.
+      // Offer a direct repair even when the picker would have just one option.
+      const incomplete = mode === 'local' && (!value.provider?.trim() || !value.model?.trim())
+      React.useEffect(() => {
+        if (state.status !== 'ready' || mode === 'off' || incomplete) return
+        let live = true
+        setInfo(null)
+        clock.list(state.value).then(data => { if (live) setInfo(data) }, () => { if (live) setInfo({ error: true }) })
+        return () => { live = false }
+      }, [state.status, state.revision, mode, incomplete, generation, clock])
+      if (state.status !== 'ready') return h('p', { style: muted }, t(state.status === 'loading' ? 'loading' : 'unavailable'))
+      async function commit(target) {
+        if (!state.writable || saving) return
+        setSaving(true)
+        try {
+          if (!await clock.save(target, state)) throw new Error('conflict')
+          setDraft(null)
+          notify('saved')
+        } catch { notify('conflict') }
+        finally { setSaving(false); reload() }
+      }
+      if (mode === 'off' || incomplete) {
+        if (!incomplete && value.provider?.trim() && value.model?.trim() && !value.legacyProvider) return h('p', { style: muted }, t('generic'))
+        const notice = !state.writable ? 'readOnly' : message === 'conflict' ? 'conflict' : incomplete ? 'incomplete' : 'inactive'
+        return h('div', { style: split },
+          h('span', { style: muted, role: 'status' }, t(notice)),
+          button(t(saving ? 'saving' : incomplete ? 'restore' : 'enable'), () => commit({}), !state.writable || saving))
+      }
+      const rows = info?.rows ?? []
+      const choices = rows.filter(selectable)
+      const selected = draft ?? (mode === 'auto' ? { provider: '', model: '' } : value)
+      const provider = selected.provider ?? ''
+      const model = selected.model ?? ''
+      const stale = draft && draft.revision !== state.revision
+      const valid = !provider || (!info?.error && choices.some(r => r.provider === provider && r.model === model))
+      const disabled = !state.writable || saving || !info
+      const providers = new Map([['', t('auto')]])
+      for (const r of choices) providers.set(r.provider, r.name === r.provider ? r.name : r.name + ' · ' + r.provider)
+      if (!providers.has(provider)) providers.set(provider, provider)
+      const models = new Map(choices.filter(r => r.provider === provider).map(r => [r.model, r.model]))
+      if (provider && !models.has(model)) models.set(model, model)
+      function edit(provider, model) {
+        setDraft({ provider, model, revision: draft?.revision ?? state.revision })
+        notify('')
+      }
+      function save() {
+        if (disabled || !valid || !draft || stale) return
+        return commit(draft)
+      }
+      const notice = stale ? 'pending' : !info ? 'loading' : info.error ? 'error' : !state.writable ? 'readOnly' :
+        !valid ? 'missing' : !rows.length ? 'empty' : info.partial ? 'partial' : message
+      return h('div', { style: { display: 'grid', gap: 14, minWidth: 0, overflowWrap: 'anywhere' }, 'data-astra-settings': true },
+        h('div', { style: split }, h('strong', { style: { fontSize: 16 } }, t('title')),
+          button(t('refresh'), () => { reload(); notify('') }, saving || !info)),
+        h('div', { style: line },
+          field(t('provider'), provider, [...providers], key => edit(key, choices.find(r => r.provider === key)?.model ?? ''), disabled),
+          provider && field(t('model'), model, [...models], id => edit(provider, id), disabled || !!info.error)),
+        h('div', { style: muted }, t(provider ? 'fixed' : 'hint')),
+        ...rows.map(row => h('div', { key: JSON.stringify([row.provider, row.model]), style: split },
+          h('span', { style: { fontSize: 13 } }, row.provider + ' / ' + row.model),
+          h('span', { style: { ...muted, fontWeight: 500, ...(row.status === 'active' ? { color: 'var(--dsw-alias-label-positive, #16835c)' } : {}) } }, t(row.status)))),
+        h('div', { style: muted }, t('scope')),
+        h('div', { style: split },
+          h('span', { style: muted, role: 'status' }, notice && t(notice)),
+          draft && h('div', { style: line },
+            button(t('reset'), () => { setDraft(null); notify('') }, saving),
+            button(t(saving ? 'saving' : 'save'), save, disabled || !valid || !!stale, true))))
+    }
+    return {
+      inject: ['slots', 'configForms', 'locale', 'remote', 'remote.models'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(ns, { zh, en }))
+        const clock = connect(ctx)
+        ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config', key: '@onlyfeng/dsh-task-clock', locale: ns, inject: () => ({ clock }),
+        }, Page)))
+      },
+      __internals: { candidates, operations, connect, zh, en },
+    }
+  },
+})

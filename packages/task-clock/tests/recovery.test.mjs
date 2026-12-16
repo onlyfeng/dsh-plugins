@@ -23,7 +23,7 @@ function session(events = log, inheritedEventCount = 0) {
 }
 
 test('recovery requires an interrupted, admitted turn owned by this session', async () => {
-  const original = { sessionId: 's', turn: 1, deadline: day + 10, provider: route.provider }
+  const original = { sessionId: 's', turn: 1, deadline: day + 10, provider: route.provider, model: route.model }
   assert.deepEqual(await interrupted(session(), config), original)
   assert.equal(await interrupted(session(log, log.length), config), undefined)
   for (const last of ['aborted', 'completed', 'error', 'blocked', 'forked', 'max-tokens']) {
@@ -106,4 +106,45 @@ test('a delayed recovery cannot replay a turn after another recovery has finishe
   delayed.resolve(log)
   assert.equal((await stale).kind, 'error')
   assert.equal(sent.length, 1)
+})
+
+test('automatic discovery never resumes one Astra variant on another model of the same provider', async () => {
+  const auto = { astraClock: 'auto' }
+  const fast = { ...route, model: route.model + '-fast' }
+  const events = [start(), step(10), user(), header(), step(100), header(fast), end()]
+  const saved = await interrupted(session(events), auto)
+  assert.equal(saved.model, fast.model)
+  assert.equal(saved.deadline, day + 100)
+  const agent = {
+    session: session(events), model: { current: () => route }, status: 'idle',
+    inbox: { nextStep: [], nextTurn: [] }, followup: () => assert.fail('cross-model resume'),
+  }
+  const cmd = recoveryCommand(auto, () => true, () => undefined, new WeakMap(), () => true)
+  assert.equal((await cmd.handler({ agent, rawInput: 'recover', signal: AbortSignal.timeout(1000) })).kind, 'error')
+})
+
+test('a 0.2 recovery uses the interrupted turn header after selecting Fast and switching back to automatic', async () => {
+  const fast = { ...route, model: route.model + '-fast' }
+  const updated = { ...config, astraClock: 'auto', model: fast.model }
+  const old = { kind: 'astra-recovery', turn: 1, deadline: day + 10, provider: route.provider, sessionId: 's' }
+  const attempt = (previous, target) => interrupted(session([
+    ...previous, start(2), step(100), user(old), header(target), end('interrupted', 2),
+  ]), updated)
+  assert.equal((await attempt(log, route))?.deadline, day + 10)
+  assert.equal(await attempt(log, fast), undefined)
+  assert.equal(await attempt([], fast), undefined)
+  assert.equal(await attempt([start(), step(10), user(), header(normal), end()], route), undefined)
+  assert.equal(await attempt([start(), step(10), user(), header(), end('completed')], route), undefined)
+  assert.equal(await attempt([start(), step(10), user(), header(), end(), start(1), end()], route), undefined)
+})
+
+test('a recovery notice predating model ids follows the interrupted legacy model after changing the primary', async () => {
+  const updated = { ...config, model: route.model + '-fast', legacyModel: route.model }
+  const legacy = { ...route, provider: config.legacyProvider, reasoningEffort: 'medium' }
+  const old = { kind: 'astra-recovery', turn: 1, deadline: day + 10, provider: legacy.provider, sessionId: 's' }
+  const attempt = async model => interrupted(session([start(), step(10), user(), header(legacy), end(),
+    start(2), step(100), user(old), header({ ...legacy, model }),
+    end('interrupted', 2)]), updated)
+  assert.equal((await attempt(legacy.model))?.deadline, day + 10)
+  assert.equal(await attempt(updated.model), undefined)
 })

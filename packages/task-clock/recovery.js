@@ -4,6 +4,24 @@ import { deadlineAt } from './clock.js'
 
 const recovery = 'astra-recovery'
 
+// 0.2 notices lack a model id. Look only inside the interrupted turn they
+// reference, since the picker may have changed several times since then.
+function previousModel(events, start, turn, config, provider) {
+  let closed = false, header
+  for (let i = start - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.type === 'turn/end') {
+      if (closed || event.data.turn !== turn || event.data.reason.kind !== 'interrupted') return
+      closed = true
+    } else if (event.type === 'turn/start') {
+      if (closed && event.data.turn === turn && header?.provider === provider && selected(config, header)) {
+        return header.model
+      }
+      return
+    } else if (closed && !header && event.type === 'request/header') header = event.data.header.config
+  }
+}
+
 // Reuse the host's durable clock and interrupted-turn closer. An inherited
 // prefix or an explicit stop must never become a continuation candidate.
 export async function interrupted(session, config) {
@@ -22,7 +40,7 @@ export async function interrupted(session, config) {
   let deadline, at, restored, admitted = false
   function commitStep() {
     if (at === undefined) return
-    deadline = selected(config, route) && route.provider === target.provider
+    deadline = selected(config, route) && route.provider === target.provider && route.model === target.model
       ? deadlineAt(deadline ?? restored, at)
       : undefined
     restored = undefined
@@ -42,7 +60,9 @@ export async function interrupted(session, config) {
       const source = event.data.source
       if (source?.kind === 'user' || source?.kind === recovery) route = undefined
       if (source?.kind === recovery && source.sessionId === session.id && source.provider === target.provider &&
-          source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline)) {
+          source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline) &&
+          (source.model === target.model || (source.model === undefined &&
+            previousModel(events, start, source.turn, config, target.provider) === target.model))) {
         restored = source.deadline
         admitted = true
       } else if (source?.kind === 'user') admitted = true
@@ -50,7 +70,7 @@ export async function interrupted(session, config) {
   }
   commitStep()
   if (!admitted || !deadline) return
-  return { sessionId: session.id, turn: last.data.turn, deadline, provider: target.provider }
+  return { sessionId: session.id, turn: last.data.turn, deadline, provider: target.provider, model: target.model }
 }
 
 const idle = agent => agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
@@ -73,7 +93,7 @@ export function recoveryCommand(config, primary, current, pending, enabled, agen
       if (!idle(agent)) return { kind: 'error', text: '会话有进行中或排队的任务。' }
       const saved = await interrupted(agent.session, config)
       signal.throwIfAborted()
-      if (!saved || saved.provider !== selection.provider) {
+      if (!saved || saved.provider !== selection.provider || saved.model !== selection.model) {
         return action === 'status'
           ? { kind: 'success', text: '已选择 Astra Persistent。下一项任务会单独计时。' }
           : { kind: 'error', text: '当前路由没有可恢复的意外中断任务。' }
@@ -88,7 +108,7 @@ export function recoveryCommand(config, primary, current, pending, enabled, agen
         return { kind: 'success', text: '上轮意外中断，原截止时间为 ' + new Date(saved.deadline).toISOString() + '。用 /astra recover 继续。' }
       }
       const latest = agent.model.current()
-      if (!idle(agent) || !enabled(agent) || latest.provider !== saved.provider || pending.has(agent)) {
+      if (!idle(agent) || !enabled(agent) || latest.provider !== saved.provider || latest.model !== saved.model || pending.has(agent)) {
         return { kind: 'error', text: '会话或模型已变化，请重新查看 /astra。' }
       }
       const message = {

@@ -1,29 +1,58 @@
-# 任务时钟与可中断等待
+# Persistent 持续模式与任务时钟
 
-插件默认关闭。可选择 GPT-6.3 Astra 的本机 Persistent 模式，或为单独的模型路由提供通用时钟。两种用法共用一个插件实例。
+在插件市场搜索 `gpt-6.3-astra`、`Persistent` 或「持续模式」即可找到本插件。英文名为 **Persistent Mode and Task Clock**。原「任务时钟与可中断等待」沿用包名 `@onlyfeng/dsh-task-clock` 和组件 ID `task-clock`，升级无需重复安装。
 
-## GPT-6.3 Astra 持续模式
+| 模型 | 可用功能 |
+| --- | --- |
+| 兼容的 GPT-6.3 Astra 和 Astra Fast | 自动注册 Persistent 档，支持任务计时、可中断等待和中断恢复。进程意外退出后，可在原会话手动恢复。 |
+| 其他模型 | 可按提供方和模型配置[通用时钟](#通用时钟)，提供读时与可中断等待。Persistent 档和跨进程恢复仅适用于上述 Astra 模型。 |
 
-在 DSH 0.3.0-rc.2 的 `llm-pi-ai` 中，选一个已经能通过 `openai-responses` 访问 Astra 的提供方。模型 ID 支持 `gpt-6.3-astra` 和 `gpt-6.3-astra-fast`，也可以带 `openai/` 前缀。该模型需要有 `medium: medium` 档。网关还需支持 `reasoning.effort="disabled"`、请求末尾的 developer 消息和普通函数工具。
+## 启用 GPT-6.3 Astra 持续模式
 
-在当前 profile 的 `cordis.patch.yml` 中，把下面的字段合入已有的两项，替换示例提供方和模型名。保留原有凭据引用、地址、上下文限制、其他依赖和固定档位。已有 `inject` 时将 `astraClockReady` 追加到列表。不要把 `persistent` 写进 `reasoningEfforts`，该版本的 pi-ai 配置校验只接受内置的档位名。
+适用于 DSH `0.3.0-rc.2`。从 `0.3.0` 开始，如果已经能通过 pi-ai 的 Responses 路由使用兼容的 Astra 普通档，安装和启用后就能选择持续档，无需编辑 YAML。
+
+1. 桌面端在「插件 → 发现」添加[插件索引](https://onlyfeng.github.io/dsh-plugins/market.json)，安装「Persistent 持续模式与任务时钟」。
+2. 打开已安装的插件详情页。在「包含的组件」中打开任务时钟开关。包和组件分别有开关，安装后组件默认关闭。
+3. 首次启用时默认自动检测。查看本页「Astra 持续模式」下的模型列表，标注「已注册」的模型可以使用持续档。若只希望一个模型提供该档位，选择提供方、模型并保存。切回「自动」可恢复所有兼容模型。保存只写时钟插件自己的配置，建议在当前任务完成后切换范围。
+4. 在会话模型选择器里选择对应的模型，再选 `Persistent` 发送任务。保留已有普通档和宿主默认模型。选回普通档即可结束持续模式。若已有会话的选择器仍显示旧目录，请重新打开选择器或重启宿主。
+
+**dsh-tui** 使用 DSH 后端。桌面端与 TUI 的 profile 彼此独立，请在需要的 profile 中安装。支持组件管理的 TUI 可运行 `/plugin enable task-clock` 并确认。再用 `/model` 选定已有的 Astra 模型，执行 `/effort persistent` 即可发送任务。用 `/effort status` 查看档位，`/effort medium` 切回普通档。无需再执行 `/astra`。
+
+### 检测条件和排查
+
+- 在「设置 → 模型」配置提供方和凭据，确保普通档已经可用。插件检查 DSH 当前提供方目录，复用已有凭据和请求头，不会添加网关、改写提供方或发送试探性推理请求。改动模型配置后可以按「重新检测」。
+- 需要 `llm-pi-ai` 的 `openai-responses` 路由和 `gpt-6.3-astra` 或 `gpt-6.3-astra-fast` 模型，ID 也可以带 `openai/` 前缀。模型须支持 developer 消息及 `medium: medium` 普通档。只配置部分普通档时，只会在已有档位上追加 Persistent。不要手动把 `persistent` 写入 `reasoningEfforts`，也不要将普通档改为 `medium: disabled`。
+- 「可选择」表示该路由在当前保存的范围之外，通过了本机检查。设置页和运行时都会使用 pi-ai 解析后的协议、档位和模型兼容性，支持直接改选继承目录默认值的模型。只读检测接口通过 DSH 连接返回提供方 ID、模型 ID 和检测结果。保存后以「已注册」和会话选择器为准。未列出时先检查凭据与模型 ID。
+- 网关还需接受 `reasoning.effort="disabled"`、请求末尾的 developer 消息和普通函数工具。网关明确拒绝 `disabled` 的 HTTP 400 会保留错误和档位，手动切回普通档即可。
+
+### 升级和手动部署
+
+旧版通用时钟继续使用原配置。已有 `astraClock: local` 的用户保留指定路由，插件不会扩大启用范围。此前手工加过 `llm-pi-ai.inject` 的用户升级后可移除其中的 `astraClockReady`，保留其他依赖。旧配置仍可运行，**停用或卸载前务必移除该旧依赖**，否则 pi-ai 会等待缺失的服务。
+
+如果旧版指定的提供方或模型为空，打开插件详情页，点击「恢复自动检测」后即可重新选择。此操作只切换插件的检测范围，不会改动提供方配置。
+
+没有图形设置页时，可在当前 profile 的 `cordis.patch.yml` 合并以下条目。只需启用组件即可自动检测。
 
 ```yaml
-- id: llm-pi-ai
-  inject: [astraClockReady]
 - id: task-clock
   disabled: false
+```
+
+若要固定一个模型，可在上面条目中设置下列 `config`。提供方使用路由 ID，模型名必须与实际 ID 一致。改为 `astraClock: auto` 可恢复自动检测。
+
+```yaml
   config:
     provider: example
     model: gpt-6.3-astra
     astraClock: local
+    useModelDefault: true
 ```
 
-重启 DSH，在模型选择器中选定 Astra，再选 `Persistent`。同一模型可切回原有的固定档位。未设置普通档默认值时使用 `medium`，明确的路由默认值优先。插件只装饰该模型的 pi-ai 适配器，复用宿主的凭据和请求头，不会为其他模型新增选项。遇到网关明确拒绝 `disabled` 的 HTTP 400 时保留原错误和档位，可以手动切到普通档。
+自动检测和从插件页保存的指定模型都沿用提供方的默认推理档位。旧版指定路由未设置 `useModelDefault` 时，如果提供方没有默认档位，继续沿用原来的 `medium` 回退行为。
 
-在 dsh-tui 的 DSH 后端，用 `/model` 选定模型，再用 `/effort persistent` 开启。选中后即可发送任务，无需再执行 `/astra`。`/effort status` 查看当前档位，`/effort medium` 切回普通档。若运行的是其他后端，应使用该后端自己的模型设置。
+此前使用独立持续路由的用户可以保留 `legacyProvider`。旧路由需要 `reasoning: medium` 和 `medium: disabled` 映射。界面切换目标时以 `legacyModel` 保留原模型 ID。新用户无需创建旧路由。
 
-如果此前使用独立的持续模式路由，可以在上面的 `config` 里额外填写 `legacyProvider: example-long-task`。此兼容入口要求旧路由仍使用相同模型 ID、`reasoning: medium` 和 `medium: disabled` 映射。新会话建议使用普通路由的 `Persistent` 档。旧版已写入历史的提示仍会保留。
+如果把 `astraClock` 设为 `off`，插件只在已指定提供方和模型且未保留旧版专用路由时启用通用时钟。其他情况下时钟保持空闲，可在插件页点「启用自动检测」恢复 Astra 功能。
 
 ### 运行与恢复
 
@@ -34,7 +63,7 @@
 
 ### 停用与验证
 
-回退、停用或卸载前，先将当前会话切回普通档位，移除 `llm-pi-ai.inject` 中的 `astraClockReady`，再还原原有时钟配置或停用插件，并重启宿主。保留这项依赖却禁用插件会让 pi-ai 等待缺失的服务。本地档位使用 0.3.0-rc.2 的适配器注册和模型目录结构，宿主升级后请先验证。
+停用前先在会话切回普通档，然后在插件详情页关闭组件。旧版升级用户请先阅读上面的依赖说明。插件针对 DSH 0.3.0-rc.2 的 pi-ai 适配器注册表实现，升级宿主前请先验证兼容性。
 
 在仓库根目录执行 `node --test packages/task-clock/tests/*.test.mjs`。安装 npm 版 DSH 后还可运行 `node scripts/verify-astra-profile.mjs <DSH包目录>`，例如 `node scripts/verify-astra-profile.mjs "$(npm root -g)/@deepseek-ai/dsh"`。可选的第二个参数是要验证的已安装时钟包目录。检查在临时 profile 中启动两个进程，使用本地 Responses 测试服务，覆盖普通档位、时钟、插话、停止、工具白名单、权限拒绝、辅助调用和跨进程恢复。
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply, Config } from '../index.js'
+import { apply, Config, settings } from '../index.js'
 import { decorate, isAstra, selected } from '../astra-adapter.js'
 import { createClock, createTools, deadlineAt, maxSleepMs } from '../clock.js'
 
@@ -25,7 +25,7 @@ function profiles(url = 'https://gateway.example/v1') {
   }))
 }
 
-class FixtureAdapter {
+class PiAiAdapter {
   constructor(config) { this.config = config }
   async resolveModel(provider, id) {
     const profile = this.config.profiles().get(provider)
@@ -43,22 +43,34 @@ class FixtureAdapter {
   }
 }
 
-function host() {
+function host(input = config) {
   const hooks = {}
+  let routes = profiles()
+  const original = new PiAiAdapter({ profiles: () => routes })
+  const foreign = { config: { profiles: () => routes } }
+  const unrelated = { adapter: foreign }
+  const adapters = new Map([...routes.keys()].map(provider => [provider, { adapter: original }]))
+  adapters.set('other', unrelated)
+  const child = {
+    llm: { adapters },
+    effect(setup) { hooks['binding/dispose'] = setup() },
+    on(key, fn) { hooks['binding/' + key] = fn },
+    emit(key) { hooks['binding/' + key]?.() },
+  }
   const ctx = {
+    connection: { fetch: { register(route) { hooks.route = route; return () => { delete hooks.route } } } },
+    logger: { warn: message => assert.fail(message) },
+    effect(setup) { hooks.dispose = setup() },
     tools: { include(obj) { hooks.tools = obj } },
     commands: { register(obj) { hooks.command = obj } },
-    inject(_deps, fn) { fn(ctx) },
+    inject(deps, fn) { fn(deps.includes('llm') ? child : ctx) },
     on(key, fn) { hooks[key] = fn },
     provide(key) { hooks.service = key },
   }
-  apply(ctx, Config(config))
-  const original = new FixtureAdapter({ profiles: () => routes })
-  let routes = profiles()
-  const llm = { registerAdapter: (_names, adapter) => adapter }
-  const wrap = name => hooks['internal/get']({ fiber: { entry: { options: { name } } } }, 'llm', null, () => llm)
-  assert.equal(wrap('unrelated'), llm)
-  const adapter = wrap('@deepseek-ai/dsh-llm-pi-ai').registerAdapter(['example', 'legacy'], original)
+  const raw = Config(input)
+  apply(ctx, raw)
+  assert.equal(adapters.get('other').adapter, foreign)
+  const adapter = adapters.get('example').adapter
   function agent(id, selection = active, header = {}) {
     return {
       model: { current: () => selection }, session: { id, header: { id, ...header } },
@@ -70,7 +82,7 @@ function host() {
     const decision = { kind: 'enter', messages: [] }
     const admitted = await hooks['agent/pre-step'](input, () => decision)
     assert.equal(admitted.messages, decision.messages)
-    assert.equal(!!admitted.startsRequestSeries, step === 1 && selected(config, selection) &&
+    assert.equal(!!admitted.startsRequestSeries, step === 1 && selected(settings(raw), selection) &&
       !subject.session.header.origin && !subject.session.header.delegationDepth)
     hooks['session/event'](subject.session, { type: 'step/start', time: at, data: { turn: 1, step } })
     return {
@@ -79,7 +91,7 @@ function host() {
       system: 'original', messages: [{ role: 'user', content: [{ type: 'text', text: 'user' }] }],
     }
   }
-  return { hooks, adapter, original, agent, step, routes, reload(value) { routes = value } }
+  return { hooks, adapter, original, agent, step, routes, raw, adapters, reload(value) { routes = value } }
 }
 
 const tail = out => out.request.messages.at(-1).content[0].text
@@ -88,16 +100,16 @@ async function call(adapter, request) {
   return (await Array.fromAsync(prepared.stream(request)))[0]
 }
 
-test('local Persistent requires a recognized Astra deployment and explicit mode', () => {
+test('existing clocks keep their original mode and manual selections validate the target', () => {
   for (const prefix of ['', 'openai/']) for (const suffix of ['', '-fast']) assert.ok(isAstra(prefix + config.model + suffix))
   for (const id of ['gpt-6.2-astra', 'gpt-6.3-astra-extra', 'alias', 'x/gpt-6.3-astra']) assert.equal(isAstra(id), false)
-  assert.equal(Config(normal).astraClock, 'off')
+  assert.equal(settings(Config(normal)).astraClock, 'off')
   for (const [patch, hint] of [
     [{ model: 'alias' }, /requires GPT/], [{ provider: ' ' }, /provider/],
     [{ legacyProvider: config.provider }, /separate/], [{ toolPrefix: 'bad prefix' }, /prefix/],
   ]) {
     const warnings = [], services = []
-    apply({ logger: { warn: message => warnings.push(message) }, provide: key => services.push(key) },
+    apply({ on() {}, logger: { warn: message => warnings.push(message) }, provide: key => services.push(key) },
       Config({ ...config, ...patch }))
     assert.deepEqual(services, ['astraClockReady'])
     assert.match(warnings[0], hint)
@@ -107,6 +119,140 @@ test('local Persistent requires a recognized Astra deployment and explicit mode'
   assert.equal(selected(config, normal), false)
   assert.equal(selected(config, active), true)
   assert.equal(selected(config, legacy), true)
+})
+
+test('the local picker checks inherited profiles without exposing settings or hiding siblings', async () => {
+  const { hooks, routes } = host({ ...config, provider: 'other' })
+  const profile = routes.get(active.provider)
+  const model = profile.piProvider.getModels()[0]
+  profile.catalogError = 'invalid sibling'
+  profile.headers = { private: 'never return' }
+  delete profile.api
+  assert.deepEqual(hooks.route.methods, ['GET'])
+  const read = async () => {
+    const res = await hooks.route.fetch()
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+    return res.json()
+  }
+  const row = { provider: active.provider, model: active.model }
+  assert.deepEqual(await read(), [{ ...row, status: 'available' }])
+  model.compat = { supportsDeveloperRole: false }
+  assert.deepEqual(await read(), [{ ...row, status: 'role' }])
+  model.compat.supportsDeveloperRole = true
+  model.thinkingLevelMap.medium = 'disabled'
+  assert.deepEqual(await read(), [{ ...row, status: 'medium' }])
+  model.api = 'openai-completions'
+  assert.deepEqual(await read(), [{ ...row, status: 'protocol' }])
+  hooks['binding/dispose']()
+  assert.deepEqual(await read(), [])
+  hooks.dispose()
+})
+
+test('automatic and picker scopes accept inherited Responses and preserve omitted and explicit defaults', async () => {
+  const { adapter, routes, hooks, raw } = host({})
+  const profile = routes.get(active.provider)
+  const inspect = async expected => {
+    const info = await adapter.resolveModel(active.provider, active.model)
+    const prepared = await adapter.prepareCall(active.provider, active.model)
+    for (const view of [info, prepared.model]) {
+      assert.deepEqual(view.reasoning.efforts.map(e => e.id), [...levels, 'persistent'])
+      assert.equal(view.reasoning.defaultEffort, expected)
+    }
+  }
+  await inspect(undefined)
+  Object.assign(raw, Config({ ...config, useModelDefault: true }))
+  await inspect(undefined)
+  const inherited = profiles().get(active.provider)
+  delete inherited.api
+  routes.set(active.provider, inherited)
+  await inspect(undefined)
+  profile.reasoning = 'high'
+  routes.set(active.provider, profile)
+  await inspect('high')
+  hooks['binding/dispose']()
+  hooks.dispose()
+})
+
+test('enabling an empty row detects compatible models, including multiple Astra ids on one provider', async () => {
+  const { adapter, routes, hooks, agent, step } = host({})
+  const entry = routes.get('example').piProvider.getModels()[0]
+  const fast = { ...active, model: active.model + '-fast' }
+  routes.get('example').piProvider.getModels = () => [entry, { ...entry, id: fast.model }]
+  const offered = async r => (await adapter.resolveModel(r.provider, r.model)).reasoning.efforts.map(e => e.id)
+  assert.deepEqual(await offered(active), [...levels, 'persistent'])
+  assert.deepEqual(await offered(fast), [...levels, 'persistent'])
+  assert.deepEqual(await offered(legacy), levels)
+  assert.deepEqual(await offered({ ...active, model: 'other' }), levels)
+  const subject = agent('auto', fast)
+  const request = await step(subject, fast)
+  assert.equal((await call(adapter, request)).wire, 'disabled')
+  const medium = await step(subject, normal)
+  const ordinary = await call(adapter, medium)
+  assert.equal(ordinary.wire, 'medium')
+  assert.equal(ordinary.request.system, 'original')
+  assert.equal(ordinary.request.messages, medium.messages)
+  hooks['binding/dispose']()
+})
+
+test('hot binding follows a replacement, restores owned adapters and leaves later registrations alone', async () => {
+  const { adapter, adapters, hooks, original, routes } = host({})
+  assert.notEqual(adapter, original)
+  const bind = hooks['binding/llm/adapters-updated']
+  bind()
+  assert.equal(adapters.get('example').adapter, adapter)
+  const next = new PiAiAdapter({ profiles: () => routes })
+  adapters.set('example', { adapter: next })
+  bind()
+  assert.notEqual(adapters.get('example').adapter, next)
+  const later = {}
+  adapters.get('legacy').adapter = later
+  hooks['binding/dispose']()
+  bind()
+  assert.equal(adapters.get('example').adapter, next)
+  assert.equal(adapters.get('legacy').adapter, later)
+})
+
+test('changing the live scope drops stale efforts without sending them as ordinary requests', async () => {
+  const { adapter, raw, step, agent, hooks } = host({})
+  const subject = agent('scope')
+  const request = await step(subject)
+  const call = await adapter.prepareCall(active.provider, active.model)
+  const updated = Config({ ...config, provider: 'second' })
+  Object.assign(raw, updated)
+  hooks['loader/volatile-update']()
+  assert.throws(() => call.stream(request), /selection changed/)
+  assert.throws(() => adapter.stream(request), /selection changed/)
+  const updatedCall = await adapter.prepareCall(active.provider, active.model)
+  assert.throws(() => updatedCall.stream(request), /selection changed/)
+  const fixed = { ...request, reasoningEffort: 'medium' }
+  for (const stream of [adapter.stream(fixed), updatedCall.stream(fixed)]) {
+    const [result] = await Array.fromAsync(stream)
+    assert.equal(result.request, fixed)
+    assert.equal(result.wire, 'medium')
+  }
+  assert.equal(hooks.tools.get('clock_sleep', subject), undefined)
+  assert.equal((await adapter.resolveModel(active.provider, active.model)).reasoning.efforts.length, 5)
+})
+
+test('a saved local provider reused for legacy does not block automatic discovery after restart', async () => {
+  const { adapter, hooks, agent } = host({ ...config, astraClock: 'auto', provider: legacy.provider })
+  const info = await adapter.resolveModel(active.provider, active.model)
+  assert.deepEqual(info.reasoning.efforts.map(e => e.id), [...levels, 'persistent'])
+  assert.equal(hooks.tools.getAll(agent('old', legacy)).length, 2)
+  hooks['binding/dispose']()
+  hooks.dispose()
+})
+
+test('reserving a previously detected provider for legacy use rechecks the same pi-ai profile', async () => {
+  const { adapter, raw, hooks, agent } = host({})
+  const offered = async () => (await adapter.resolveModel(active.provider, active.model)).reasoning.efforts.length
+  assert.equal(await offered(), 6)
+  Object.assign(raw, Config({ astraClock: 'auto', legacyProvider: active.provider, legacyModel: active.model }))
+  hooks['loader/volatile-update']()
+  assert.equal(await offered(), 5)
+  assert.equal(hooks.tools.getAll(agent('legacy', normal)).length, 0)
+  Object.assign(raw, Config({}))
+  assert.equal(await offered(), 6)
 })
 
 test('only the exact Responses model gets a new choice and prepared calls preserve their original configuration', async () => {

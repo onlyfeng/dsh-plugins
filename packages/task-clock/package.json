@@ -1,7 +1,7 @@
 {
   "name": "@onlyfeng/dsh-task-clock",
-  "version": "0.2.0",
-  "description": "A scoped task clock with opt-in local GPT-6.3 Astra Persistent for DSH Responses routes.",
+  "version": "0.3.0",
+  "description": "Add Persistent to compatible GPT-6.3 Astra and Astra Fast Responses routes. Track time, interrupt waits and manually resume interrupted tasks. Other models can use the task clock separately.",
   "type": "module",
   "license": "MIT",
   "author": "onlyfeng",
@@ -19,11 +19,19 @@
     "dsh",
     "cordis",
     "plugin",
-    "task-clock"
+    "task-clock",
+    "persistent",
+    "gpt-6.3-astra",
+    "gpt-6.3-astra-fast",
+    "持续模式",
+    "任务时钟",
+    "中断恢复",
+    "可中断等待"
   ],
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
@@ -31,6 +39,7 @@
   "files": [
     "*.js",
     "locale",
+    "docs",
     "icon.svg",
     "cordis.patch.yml",
     "README.md",
@@ -42,6 +51,15 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
     }
   },
   "dependencies": {

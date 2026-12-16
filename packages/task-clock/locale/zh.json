@@ -1,1 +1,1 @@
-{"meta":{"title":"任务时钟与可中断等待","description":"为指定模型提供 UTC 时钟，或在 Responses 路由中启用 GPT-6.3 Astra 持续模式。"}}
+{"meta":{"title":"Persistent 持续模式与任务时钟","description":"为 GPT-6.3 Astra（gpt-6.3-astra）和 Astra Fast 的兼容 Responses 路由添加 Persistent 档，支持任务计时、可中断等待和意外中断后的手动恢复。其他模型可单独配置通用时钟。","detail":"docs/DETAIL.zh.md"}}

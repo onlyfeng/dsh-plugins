@@ -1,1 +1,1 @@
-{"meta":{"title":"Task clock and interruptible wait","description":"Add a local clock to one model or enable GPT-6.3 Astra Persistent on a Responses route."}}
+{"meta":{"title":"Persistent Mode and Task Clock","description":"Add Persistent to compatible Responses routes for GPT-6.3 Astra (gpt-6.3-astra) and Astra Fast (gpt-6.3-astra-fast). Track time, interrupt waits and manually resume interrupted tasks. Other models can use the task clock separately.","detail":"docs/DETAIL.en.md"}}
