@@ -57,11 +57,11 @@
     },
     "@onlyfeng/dsh-task-clock": {
       "title": {
-        "en": "Task clock and interruptible wait",
-        "zh": "任务时钟与可中断等待"
+        "en": "Persistent Mode and Task Clock",
+        "zh": "Persistent 持续模式与任务时钟"
       },
       "dist-tags": {
-        "latest": "0.2.0"
+        "latest": "0.3.0"
       }
     },
     "@onlyfeng/dsh-image-generate": {
@@ -206,6 +206,12 @@
       "version": "0.2.0",
       "path": "packages/task-clock",
       "commit": "dd32e708912a9da2356bc9a5e3357a370ff4f827"
+    },
+    {
+      "name": "@onlyfeng/dsh-task-clock",
+      "version": "0.3.0",
+      "path": "packages/task-clock",
+      "commit": "531f01fc4a9d000122022b2ccf87f58040cfefc7"
     }
   ]
 }
