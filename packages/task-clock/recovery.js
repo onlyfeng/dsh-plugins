@@ -3,26 +3,49 @@ import { isAstra, persistent, selected } from './astra-adapter.js'
 import { deadlineAt } from './clock.js'
 
 const recovery = 'astra-recovery'
+const queued = 'astra-recovery-pending'
 
-// A recorded Persistent effort identifies its own route even after the user
-// narrows discovery. An ordinary medium header needs the dedicated legacy route.
-function recordedPersistent(config, route) {
-  if (!route?.provider || !isAstra(route.model)) return false
-  return route.reasoningEffort === persistent ||
-    (route.provider === config.legacyProvider && selected(config, route))
+// Queuing a command does not prove that a persistent step consumed it.
+// Only the message returned to DSH from an admitted step becomes evidence.
+export function admitRecovery(decision, saved, legacy) {
+  if (!decision.messages.some(m => m.source?.kind === queued)) return { decision }
+  const messages = []
+  let restored
+  for (const message of decision.messages) {
+    if (message.source?.kind !== queued) messages.push(message)
+    else if (saved && message.id === saved.id && restored === undefined) {
+      messages.push({ ...message, source: { ...message.source, kind: recovery, legacy } })
+      restored = saved.deadline
+    }
+  }
+  // Drop a stale continuation before it reaches a different model. Preserve
+  // genuine input if DSH claimed it together with the queued notice.
+  if (restored === undefined && !messages.some(m => m.source?.kind === 'user')) return { decision: { kind: 'reject' } }
+  return { decision: { ...decision, messages }, restored }
+}
+
+// New notices identify the route as it was when recovery was admitted.
+// Unmarked notices predate admission checks. Accept medium for those only
+// while the complete dedicated provider/model mapping still matches.
+function matchesNotice(config, notice, route) {
+  if (!route?.provider || route.provider !== notice.provider || !isAstra(route.model)) return false
+  if (route.reasoningEffort === persistent) return notice.legacy === undefined || notice.legacy === false
+  if (route.reasoningEffort !== 'medium' && route.reasoningEffort !== undefined) return false
+  return notice.legacy === true || (notice.legacy === undefined && route.provider === config.legacyProvider &&
+    selected(config, route))
 }
 
 // 0.2 notices lack a model id. Look only inside the interrupted turn they
 // reference, since the picker may have changed several times since then.
-function previousModel(events, start, turn, config, provider) {
+function previousModel(events, start, notice, config) {
   let closed = false, header
   for (let i = start - 1; i >= 0; i--) {
     const event = events[i]
     if (event.type === 'turn/end') {
-      if (closed || event.data.turn !== turn || event.data.reason.kind !== 'interrupted') return
+      if (closed || event.data.turn !== notice.turn || event.data.reason.kind !== 'interrupted') return
       closed = true
     } else if (event.type === 'turn/start') {
-      if (closed && event.data.turn === turn && header?.provider === provider && recordedPersistent(config, header)) {
+      if (closed && event.data.turn === notice.turn && matchesNotice(config, notice, header)) {
         return header.model
       }
       return
@@ -51,9 +74,9 @@ export async function interrupted(session, config) {
     // The notice belongs to the step that consumed it. That step can admit
     // the turn even when a later model switch starts a different clock.
     let restored
-    if (notice && recordedPersistent(config, route) && notice.provider === route.provider &&
+    if (notice && matchesNotice(config, notice, route) &&
         (notice.model === route.model || (notice.model === undefined &&
-          previousModel(events, start, notice.turn, config, notice.provider) === route.model))) {
+          previousModel(events, start, notice, config) === route.model))) {
       admitted = true
       restored = notice.deadline
     }
@@ -75,7 +98,7 @@ export async function interrupted(session, config) {
     if (event.type === 'request/header' && at !== undefined) route = event.data.header.config
     if (event.type === 'user/message' && at !== undefined) {
       const source = event.data.source
-      if (source?.kind === 'user' || source?.kind === recovery) route = undefined
+      if (source?.kind === 'user' || source?.kind === recovery || source?.kind === queued) route = undefined
       if (source?.kind === recovery && source.sessionId === session.id &&
           source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline)) notice = source
       if (source?.kind === 'user') admitted = true
@@ -126,7 +149,7 @@ export function recoveryCommand(config, primary, current, pending, enabled, agen
       }
       const message = {
         id: randomUUID(), role: 'user',
-        source: { kind: recovery, form: 'notice', summary: 'Resume interrupted Astra task', ...saved },
+        source: { kind: queued, form: 'notice', summary: 'Resume interrupted Astra task', ...saved },
         content: [{ type: 'text', text: 'Resume the interrupted task from the last verified state. Check the outcome of any unfinished operation before acting. Do not replay a wait or repeat a side effect blindly.' }],
       }
       pending.set(agent, { id: message.id, ...saved })

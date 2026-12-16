@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { interrupted, recoveryCommand } from '../recovery.js'
+import { admitRecovery, interrupted, recoveryCommand } from '../recovery.js'
 import { maxSleepMs as half } from '../clock.js'
 
 const day = 2 * half
@@ -82,6 +82,13 @@ test('status is read-only and recovery queues a single explicit continuation wit
   assert.deepEqual(results.map(r => r.kind), ['success', 'error'])
   assert.equal(sent.length, 1)
   assert.equal(sent[0].source.deadline, day + 10)
+  assert.equal(sent[0].source.legacy, undefined)
+  const decision = { kind: 'enter', messages: sent }
+  const { decision: admitted, restored } = admitRecovery(decision, pending.get(agent), false)
+  assert.equal(restored, day + 10)
+  assert.equal(admitted.messages[0].source.legacy, false)
+  assert.equal(admitted.messages[0].source.kind, 'astra-recovery')
+  assert.equal(sent[0].source.kind, 'astra-recovery-pending')
   assert.equal(sent[0].content[0].type, 'text')
   assert.equal(pending.get(agent).id, sent[0].id)
 })
@@ -188,4 +195,45 @@ test('a recovery notice predating model ids follows the interrupted legacy model
     end('interrupted', 2)]), updated)
   assert.equal((await attempt(legacy.model))?.deadline, day + 10)
   assert.equal(await attempt(updated.model), undefined)
+})
+
+test('new recovery notices remember the historical legacy mapping across edits and removal', async () => {
+  for (const effort of ['medium', undefined]) {
+    const legacy = { ...route, provider: config.legacyProvider, reasoningEffort: effort }
+    const history = [start(), step(10), user(), header(legacy), end()]
+    const sent = []
+    const agent = {
+      session: session(history), model: { current: () => legacy }, status: 'idle',
+      inbox: { nextStep: [], nextTurn: [] }, followup: msg => sent.push(msg),
+    }
+    const agents = { turnBoundaryOf: () => ({ lastTurn: 1, openTurnStartSeq: null }) }
+    const pending = new WeakMap()
+    const cmd = recoveryCommand(config, () => true, () => undefined, pending, () => true, agents)
+    const result = await cmd.handler({ agent, rawInput: 'recover', signal: AbortSignal.timeout(1000) })
+    assert.equal(result.kind, 'success')
+    const { source } = admitRecovery({ kind: 'enter', messages: sent }, pending.get(agent), true).decision.messages[0]
+    assert.equal(source.legacy, true)
+    const retry = (scope, notice = source, first = legacy) => interrupted(session([
+      ...history, start(2), step(100), user(notice), header(first), step(200), header(), end('interrupted', 2),
+    ]), scope)
+    const remapped = { ...config, legacyModel: route.model + '-fast' }
+    for (const scope of [remapped, { ...config, legacyProvider: 'another' }, { astraClock: 'auto' }]) {
+      assert.deepEqual(await retry(scope), {
+        sessionId: 's', turn: 2, deadline: day + 200, provider: route.provider, model: route.model,
+      })
+      assert.equal(await retry(scope, { ...source, legacy: false }), undefined)
+      assert.equal(await retry(scope, sent[0].source), undefined)
+      assert.equal(await retry(scope, source, { ...legacy, reasoningEffort: 'high' }), undefined)
+      assert.equal(await retry(scope, source, { ...legacy, reasoningEffort: 'persistent' }), undefined)
+      assert.equal(await retry(scope, source, { ...legacy, model: remapped.legacyModel }), undefined)
+    }
+    const { legacy: marker, ...unmarked } = source
+    const { model, ...old } = unmarked
+    for (const historical of [unmarked, old]) {
+      assert.equal((await retry(config, historical))?.deadline, day + 200)
+      assert.equal(await retry(remapped, historical), undefined)
+      assert.equal(await retry({ ...config, legacyProvider: 'another' }, historical), undefined)
+    }
+    assert.equal(await retry({ ...config, model: remapped.legacyModel }), undefined)
+  }
 })

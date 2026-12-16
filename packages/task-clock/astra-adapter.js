@@ -109,8 +109,8 @@ export function decorate(base, config, runtime) {
         (!local || !runtime.live || !selected(config, request))) {
       throw new Error('Astra Persistent selection changed. Select an available effort and retry.')
     }
-    if (!local) return plain.stream(request)
-    const planned = runtime.plan(request)
+    if (!local && !isAstra(request.model)) return plain.stream(request)
+    const planned = runtime.plan(request, !!local)
     if (!planned.persistent) return plain.stream(planned.request)
     return explainRejection(local.stream({ ...planned.request, reasoningEffort: 'medium' }))
   }

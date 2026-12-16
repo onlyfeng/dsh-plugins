@@ -58,6 +58,7 @@ function host(input = config) {
     emit(key) { hooks['binding/' + key]?.() },
   }
   const ctx = {
+    agents: { turnBoundaryOf: () => ({ lastTurn: 1, openTurnStartSeq: null }) },
     connection: { fetch: { register(route) { hooks.route = route; return () => { delete hooks.route } } } },
     logger: { warn: message => assert.fail(message) },
     effect(setup) { hooks.dispose = setup() },
@@ -210,6 +211,49 @@ test('hot binding follows a replacement, restores owned adapters and leaves late
   bind()
   assert.equal(adapters.get('example').adapter, next)
   assert.equal(adapters.get('legacy').adapter, later)
+})
+
+test('only active steps admit queued recovery notices after a model reconfiguration', async () => {
+  for (const mode of ['accepted', 'remapped', 'with-input']) {
+    const { hooks, agent, raw, adapter, routes } = host()
+    const subject = agent('recover', legacy)
+    const header = { config: legacy }
+    subject.session.readEvents = async () => [
+      { type: 'turn/start', data: { turn: 1 } }, { type: 'step/start', time: 10 },
+      { type: 'user/message', data: { source: { kind: 'user' } } }, { type: 'request/header', data: { header } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } },
+    ]
+    subject.session.requestHeader = () => header
+    const messages = []
+    subject.followup = message => messages.push(message)
+    assert.equal((await hooks.command.handler({ agent: subject, rawInput: 'recover', signal })).kind, 'success')
+    assert.equal(messages[0].source.legacy, undefined)
+    if (mode !== 'accepted') {
+      Object.assign(raw, Config({ ...config, legacyModel: legacy.model + '-fast' }))
+      hooks['loader/volatile-update']()
+    }
+    if (mode === 'with-input') messages.push({ id: 'new', source: { kind: 'user' } })
+    const result = await hooks['agent/pre-step']({ agent: subject, modelSelection: legacy, signal, turn: 2, step: 1 },
+      () => ({ kind: 'enter', messages }))
+    if (mode === 'accepted') {
+      assert.equal(result.messages[0].source.legacy, true)
+      assert.equal(result.messages[0].source.kind, 'astra-recovery')
+      assert.equal(result.startsRequestSeries, true)
+      const prepared = await adapter.prepareCall(legacy.provider, legacy.model)
+      const request = { ...legacy, sessionId: subject.session.id, signal, messages: result.messages }
+      const original = routes.get(legacy.provider)
+      routes.delete(legacy.provider)
+      assert.throws(() => prepared.stream(request), /changed during recovery/)
+      routes.set(legacy.provider, original)
+      Object.assign(raw, Config({ ...config, legacyModel: legacy.model + '-fast' }))
+      hooks['loader/volatile-update']()
+      assert.throws(() => prepared.stream(request), /changed during recovery/)
+      assert.throws(() => adapter.stream(request), /changed during recovery/)
+    } else if (mode === 'with-input') assert.deepEqual(result.messages, [messages[1]])
+    else assert.equal(result.kind, 'reject')
+    hooks['binding/dispose']()
+    hooks.dispose()
+  }
 })
 
 test('changing the live scope drops stale efforts without sending them as ordinary requests', async () => {

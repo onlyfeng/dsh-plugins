@@ -1,6 +1,6 @@
 import { createClock, createTools } from './clock.js'
 import { intercept, isAstra, selected, targeted } from './astra-adapter.js'
-import { recoveryCommand } from './recovery.js'
+import { admitRecovery, recoveryCommand } from './recovery.js'
 
 function primary(agent) {
   const header = agent?.session?.header
@@ -59,25 +59,29 @@ export function applyAstra(ctx, config) {
     if (find(agent)) steps.delete(agent.session.id)
   }
   ctx.on('agent/pre-step', async ({ agent, modelSelection, signal, turn, step }, next) => {
-    const decision = await next()
+    const proposed = await next()
     const route = modelSelection.provider
     const model = modelSelection.model
-    if (signal.aborted || decision.kind === 'reject' || !targeted(config, route, model)) {
+    if (signal.aborted || proposed.kind === 'reject') {
       finish(agent)
-      return decision
+      return proposed
     }
     const saved = pending.get(agent)
     pending.delete(agent)
-    const restored = saved && saved.provider === route && saved.model === model && decision.messages.some(m => m.id === saved.id)
-      ? saved.deadline : undefined
     const root = primary(agent)
     const active = root && selected(config, modelSelection) && runtime.supports(modelSelection)
+    const valid = active && saved && saved.provider === route && saved.model === model
+    const { decision, restored } = admitRecovery(proposed, valid ? saved : undefined, route === config.legacyProvider)
+    if (decision.kind === 'reject' || !targeted(config, route, model)) {
+      finish(agent)
+      return decision
+    }
     if (!active || find(agent)?.route !== route || find(agent)?.model !== model) clock.finish(agent)
     steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
     // recovery. Tool-only steps can keep the current series.
-    if (active && (step === 1 || decision.messages.some(m => m.source?.kind === 'user'))) {
+    if (active && (step === 1 || restored !== undefined || decision.messages.some(m => m.source?.kind === 'user'))) {
       return { ...decision, startsRequestSeries: true }
     }
     return decision
@@ -104,11 +108,15 @@ export function applyAstra(ctx, config) {
       if (!warned) ctx.logger.warn('The pi-ai adapter is incompatible with local Astra Persistent.')
       warned = true
     },
-    plan(request) {
+    plan(request, available) {
       const step = steps.get(request.sessionId)
       const local = selected(config, request)
       const admitted = step && step.route === request.provider && step.model === request.model && step.signal === request.signal &&
         !step.signal.aborted && request.purpose === undefined
+      if (admitted && step.restored !== undefined && (!available || !local || !runtime.supports(request))) {
+        throw new Error('Astra Persistent route changed during recovery. Check the selected model and effort.')
+      }
+      if (!available) return { request }
       if (!admitted || !step.root) {
         if (local && !admitted && request.purpose === undefined) {
           throw new Error('Astra Persistent requires an active DSH conversation turn')
