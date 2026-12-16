@@ -1,6 +1,6 @@
 import { createClock, createTools } from './clock.js'
-import { intercept, isAstra, selected } from './astra-adapter.js'
-import { recoveryCommand } from './recovery.js'
+import { intercept, isAstra, selected, targeted } from './astra-adapter.js'
+import { admitRecovery, recoveryCommand } from './recovery.js'
 
 function primary(agent) {
   const header = agent?.session?.header
@@ -32,9 +32,10 @@ function reminder(request, time, [read, sleep]) {
 }
 
 export function applyAstra(ctx, config) {
-  if (!config.provider?.trim()) throw new Error('Astra Persistent needs a provider')
-  if (!isAstra(config.model)) throw new Error('astraClock requires GPT-6.3 Astra or Astra Fast')
-  if (config.legacyProvider && (config.legacyProvider === config.provider || !config.legacyProvider.trim())) {
+  if (config.astraClock === 'local' && !config.provider?.trim()) throw new Error('Astra Persistent needs a provider')
+  if (config.astraClock === 'local' && !isAstra(config.model)) throw new Error('astraClock requires GPT-6.3 Astra or Astra Fast')
+  if (config.legacyProvider && (!config.legacyProvider.trim() ||
+      (config.astraClock === 'local' && config.legacyProvider === config.provider))) {
     throw new Error('The legacy provider must be a separate route')
   }
   const clock = createClock()
@@ -58,25 +59,29 @@ export function applyAstra(ctx, config) {
     if (find(agent)) steps.delete(agent.session.id)
   }
   ctx.on('agent/pre-step', async ({ agent, modelSelection, signal, turn, step }, next) => {
-    const decision = await next()
+    const proposed = await next()
     const route = modelSelection.provider
-    if (signal.aborted || decision.kind === 'reject' || modelSelection.model !== config.model ||
-        (route !== config.provider && route !== config.legacyProvider)) {
+    const model = modelSelection.model
+    if (signal.aborted || proposed.kind === 'reject') {
       finish(agent)
-      return decision
+      return proposed
     }
     const saved = pending.get(agent)
     pending.delete(agent)
-    const restored = saved && saved.provider === route && decision.messages.some(m => m.id === saved.id)
-      ? saved.deadline : undefined
     const root = primary(agent)
     const active = root && selected(config, modelSelection) && runtime.supports(modelSelection)
-    if (!active || find(agent)?.route !== route) clock.finish(agent)
-    steps.set(agent.session.id, { agent, route, signal, turn, step, root, active, restored })
+    const valid = active && saved && saved.provider === route && saved.model === model
+    const { decision, restored } = admitRecovery(proposed, valid ? saved : undefined, route === config.legacyProvider)
+    if (decision.kind === 'reject' || !targeted(config, route, model)) {
+      finish(agent)
+      return decision
+    }
+    if (!active || find(agent)?.route !== route || find(agent)?.model !== model) clock.finish(agent)
+    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, modelSelection })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
     // recovery. Tool-only steps can keep the current series.
-    if (active && (step === 1 || decision.messages.some(m => m.source?.kind === 'user'))) {
+    if (active && (step === 1 || restored !== undefined || decision.messages.some(m => m.source?.kind === 'user'))) {
       return { ...decision, startsRequestSeries: true }
     }
     return decision
@@ -97,16 +102,30 @@ export function applyAstra(ctx, config) {
   let warned = false
   const runtime = {
     live: true,
+    views: new WeakMap(),
     supports: () => false,
+    prune() {
+      for (const step of steps.values()) {
+        if (step.active && (!selected(config, step.modelSelection) || !runtime.supports(step.modelSelection))) {
+          clock.finish(step.agent)
+          step.active = false
+          step.time = undefined
+        }
+      }
+    },
     warn() {
       if (!warned) ctx.logger.warn('The pi-ai adapter is incompatible with local Astra Persistent.')
       warned = true
     },
-    plan(request) {
+    plan(request, available) {
       const step = steps.get(request.sessionId)
       const local = selected(config, request)
-      const admitted = step && step.route === request.provider && step.signal === request.signal &&
+      const admitted = step && step.route === request.provider && step.model === request.model && step.signal === request.signal &&
         !step.signal.aborted && request.purpose === undefined
+      if (admitted && step.restored !== undefined && (!available || !local || !runtime.supports(request))) {
+        throw new Error('Astra Persistent route changed during recovery. Check the selected model and effort.')
+      }
+      if (!available) return { request }
       if (!admitted || !step.root) {
         if (local && !admitted && request.purpose === undefined) {
           throw new Error('Astra Persistent requires an active DSH conversation turn')
@@ -118,8 +137,8 @@ export function applyAstra(ctx, config) {
           ...(filtered ? { tools: filtered } : {}),
         } }
       }
+      if (!local) return { request }
       const system = [request.system, instructions(request)].filter(Boolean).join('\n\n')
-      if (!local) return { request: { ...request, system } }
       if (!runtime.live || !step.active || !step.time) throw new Error('Astra Persistent has no active task clock')
       const text = reminder(request, step.time, tools)
       const update = { role: 'developer', source: { kind: 'task-clock' }, content: [{ type: 'text', text }] }
@@ -137,7 +156,7 @@ export function applyAstra(ctx, config) {
     child.commands.register(recoveryCommand(config, primary, agent => find(agent)?.time, pending, enabled, child.agents))
   })
   intercept(ctx, config, runtime)
-  ctx.on('dispose', () => {
+  ctx.effect(() => () => {
     runtime.live = false
     steps.clear()
     clock.dispose()

@@ -8,16 +8,67 @@ const normal = { ...target, model: 'ordinary' }
 const agentFor = model => ({ model: { current: () => model }, inbox: { nextStep: [] } })
 const signal = new AbortController().signal
 
-function host() {
+function host(config = Config(target)) {
   const events = {}
   const ctx = {
+    effect(setup) { events.dispose = setup() },
+    provide(key) { events.service = key },
+    fiber: { restart() { events.restarted = true } },
     tools: { include(obj) { events.tools = obj } },
     systemPrompt: { section(obj) { events.prompt = obj.text } },
     on(event, callback) { events[event] = callback },
   }
-  apply(ctx, Config(target))
+  apply(ctx, config)
   return events
 }
+
+test('off waits for a complete generic route without registering tools or losing the legacy dependency', () => {
+  for (const values of [{}, { provider: 'example' }, { model: 'example' }, { ...target, legacyProvider: 'old' }]) {
+    const settings = Config({ ...values, astraClock: 'off' })
+    const hooks = host(settings)
+    assert.equal(hooks.service, 'astraClockReady')
+    assert.equal(hooks.tools, undefined)
+    assert.equal(hooks.prompt, undefined)
+    Object.assign(settings, Config({ astraClock: 'auto' }))
+    hooks['loader/volatile-update']()
+    assert.equal(hooks.restarted, true)
+  }
+})
+
+test('a live generic route change moves both tool visibility and prompts', () => {
+  const config = Config(target)
+  const hooks = host(config)
+  assert.equal(hooks.service, 'astraClockReady')
+  const before = agentFor(target), after = agentFor(normal)
+  assert.equal(hooks.tools.getAll(before).length, 2)
+  Object.assign(config, Config(normal))
+  assert.equal(hooks.tools.getAll(before).length, 0)
+  assert.equal(hooks.tools.getAll(after).length, 2)
+  assert.equal(hooks.prompt({ agent: before, modelSelection: target, signal }), '')
+  assert.match(hooks.prompt({ agent: after, modelSelection: normal, signal }), /task_clock_now/)
+  hooks.dispose()
+})
+
+test('a live generic model or provider change interrupts waits and clears the former deadline', async () => {
+  const config = Config(target)
+  const hooks = host(config)
+  const agent = agentFor(target)
+  const [read, sleep] = hooks.tools.getAll(agent)
+  let modelSelection = target
+  for (const next of [normal, { ...normal, provider: 'other' }]) {
+    const turn = { agent, modelSelection, signal }
+    hooks.prompt(turn)
+    const wait = sleep.execute({ duration_ms: 2000 }, turn)
+    hooks['loader/volatile-update']()
+    assert.ok(JSON.parse(await read.execute({}, turn)).deadline)
+    Object.assign(config, Config(next))
+    hooks['loader/volatile-update']()
+    assert.equal(JSON.parse(await wait).status, 'interrupted')
+    await assert.rejects(read.execute({}, turn), /inactive/)
+    modelSelection = next
+  }
+  hooks.dispose()
+})
 
 test('per-agent and per-turn deadlines refresh once at the boundary', () => {
   let now = 0

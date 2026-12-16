@@ -426,10 +426,10 @@
     {
       "name": "@onlyfeng/dsh-task-clock",
       "title": {
-        "en": "Task clock and interruptible wait",
-        "zh": "任务时钟与可中断等待"
+        "en": "Persistent Mode and Task Clock",
+        "zh": "Persistent 持续模式与任务时钟"
       },
-      "description": "A scoped task clock with opt-in local GPT-6.3 Astra Persistent for DSH Responses routes.",
+      "description": "Add Persistent to compatible GPT-6.3 Astra and Astra Fast Responses routes. Track time, interrupt waits and manually resume interrupted tasks. Other models can use the task clock separately.",
       "author": "onlyfeng",
       "homepage": "https://github.com/onlyfeng/dsh-plugins/tree/main/packages/task-clock#readme",
       "repository": {
@@ -442,13 +442,33 @@
           "dsh",
           "cordis",
           "plugin",
-          "task-clock"
+          "task-clock",
+          "persistent",
+          "gpt-6.3-astra",
+          "gpt-6.3-astra-fast",
+          "持续模式",
+          "任务时钟",
+          "中断恢复",
+          "可中断等待"
         ]
       },
       "dist-tags": {
-        "latest": "0.2.0"
+        "latest": "0.3.0"
       },
       "versions": [
+        {
+          "version": "0.3.0",
+          "publishTimestamp": 1797421431,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "c65dfa5c21f9c9f462a63160f6f08376db5a08da",
+            "path": "packages/task-clock"
+          },
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          }
+        },
         {
           "version": "0.2.0",
           "publishTimestamp": 1797401120,

@@ -6,30 +6,69 @@ import { applyAstra } from './astra.js'
 export const name = 'task-clock'
 export const inject = ['tools', 'systemPrompt']
 export const Config = z.object({
-  provider: z.string(),
-  model: z.string(),
+  provider: z.string().volatile(),
+  model: z.string().volatile(),
   toolPrefix: z.string(),
-  astraClock: z.union(['off', 'local']).default('off'),
-  legacyProvider: z.string(),
+  astraClock: z.union(['off', 'local', 'auto']).volatile(),
+  useModelDefault: z.boolean().volatile(),
+  legacyProvider: z.string().volatile(),
+  legacyModel: z.string().volatile(),
 })
 
-export function apply(ctx, config) {
-  const { provider, model, toolPrefix = 'task_clock' } = config
-  if (config.astraClock === 'local') {
+// The empty bundle row opts into discovery when enabled. Existing generic
+// clocks have a provider/model but no Astra option, and keep their old mode.
+export function settings(raw) {
+  const read = field => typeof field?.get === 'function' ? field.get() : field
+  return {
+    get provider() { return read(raw.provider) },
+    get model() { return read(raw.model) },
+    get useModelDefault() { return read(raw.useModelDefault) },
+    get astraClock() {
+      return read(raw.astraClock) ?? (this.provider == null && this.model == null ? 'auto' : 'off')
+    },
+    get legacyProvider() { return read(raw.legacyProvider) },
+    get legacyModel() { return read(raw.legacyModel) },
+    toolPrefix: raw.toolPrefix,
+  }
+}
+
+function binding(config) {
+  if (config.astraClock !== 'off') return 'astra'
+  return config.provider?.trim() && config.model?.trim() && !config.legacyProvider ? 'generic' : 'inactive'
+}
+
+export function apply(ctx, raw) {
+  const config = settings(raw)
+  const mode = binding(config)
+  const clock = mode === 'generic' ? createClock() : undefined
+  let { provider, model } = config
+  // An incomplete generic route stays inactive. Cordis must replace tools
+  // and hooks only when changing implementations or retrying a failed setup.
+  let retry = false
+  ctx.on('loader/volatile-update', () => {
+    if (retry || mode !== binding(config)) return ctx.fiber.restart()
+    if (clock && (provider !== config.provider || model !== config.model)) {
+      clock.dispose()
+      provider = config.provider
+      model = config.model
+    }
+  })
+  // A 0.2 profile may still require this service even with Astra switched off.
+  ctx.provide('astraClockReady', Object.freeze({}))
+  if (mode !== 'generic') {
     try {
-      applyAstra(ctx, config)
+      if (mode === 'astra') applyAstra(ctx, config)
     } catch (error) {
       // A bad local model, prefix or name collision must not prevent the
       // pi-ai plugin from serving every other provider in this profile.
+      retry = true
       ctx.logger.warn('Local Astra Persistent unavailable. Keeping pi-ai defaults. ' + error.message)
     }
-    ctx.provide('astraClockReady', Object.freeze({}))
     return
   }
-  if (!provider?.trim() || !model?.trim()) throw new Error('Task clock needs a provider and model')
-  if (config.legacyProvider) throw new Error('legacyProvider requires astraClock set to local')
-  const selected = value => value?.provider === provider && value.model === model
-  const clock = createClock()
+  const { toolPrefix = 'task_clock' } = config
+  const selected = value => binding(config) === 'generic' && !!value?.provider && !!value.model &&
+    value.provider === config.provider && value.model === config.model
   const tools = createTools(clock, toolPrefix)
   const instructions = guidance(toolPrefix)
   // An unscoped query enumerates definitions. Scoped lookup and listing must agree.
@@ -73,5 +112,5 @@ export function apply(ctx, config) {
   ctx.on('agent/inbox/inserted', ({ agent }) => clock.interrupt(agent))
   ctx.on('agent/status', ({ agent, status }) => { if (status === 'idle') clock.finish(agent) })
   ctx.on('agent/disposed', ({ agent }) => clock.finish(agent))
-  ctx.on('dispose', () => clock.dispose())
+  ctx.effect(() => () => clock.dispose())
 }

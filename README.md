@@ -10,7 +10,7 @@
 | Agent 团队协作与任务交接 | `@onlyfeng/dsh-team-coop` |
 | 网页搜索网关 | `@onlyfeng/dsh-web-search-gateway` |
 | [图像生成](packages/image-generate) | `@onlyfeng/dsh-image-generate` |
-| [任务时钟与可中断等待](packages/task-clock) | `@onlyfeng/dsh-task-clock` |
+| [Persistent 持续模式与任务时钟](packages/task-clock) | `@onlyfeng/dsh-task-clock` |
 | [会话请求头](packages/session-header) | `@onlyfeng/dsh-session-header` |
 
 已有旧版网页搜索网关的用户可按[迁移说明](packages/web-search-gateway/README.md#从旧包升级)切换。GitLab 评审插件的稳定版本提供只读能力，候选版的讨论写入需要按主机启用。
@@ -21,7 +21,7 @@
 
 - DSH 0.3 的「变更请求与工作树」已内置 GitLab。仅使用项目 MR 选择器时可直接搭配内置提供方。需要本仓库的主机白名单和讨论写入控制时，按[提供方切换说明](packages/forge-gitlab/README.md#在-desktop-中使用)操作。
 - `team-coop` 按当前会话和角色提供工具。已有会话切换预设后，新一轮工具列表会随之变化。
-- [任务时钟](packages/task-clock) 从 `0.2.0` 起可为指定的 GPT-6.3 Astra Responses 模型增加 `Persistent` 档位。需要显式启用，支持本机读时、可中断等待和恢复意外中断任务的预算。
+- [Persistent 持续模式与任务时钟](packages/task-clock) 从 `0.3.0` 起，启用组件后自动为兼容的 GPT-6.3 Astra 和 Astra Fast Responses 路由添加 `Persistent` 档，支持任务计时、可中断等待和意外中断后的手动恢复。可在插件页限定提供方和模型。其他模型可单独配置通用时钟。在市场搜索 `gpt-6.3-astra` 或「持续模式」即可找到。
 - 搜索网关保留原配置。DSH 判断 `engines.dsh` 时包含预发布版本，`<0.3.0` 也会匹配 `0.3.0-rc.x`。需要排除整个 0.3 系列时使用 `<0.3.0-0`。
 
 ### 本机兼容性验证

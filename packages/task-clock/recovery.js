@@ -1,8 +1,57 @@
 import { randomUUID } from 'node:crypto'
-import { selected } from './astra-adapter.js'
+import { isAstra, persistent, selected } from './astra-adapter.js'
 import { deadlineAt } from './clock.js'
 
 const recovery = 'astra-recovery'
+const queued = 'astra-recovery-pending'
+
+// Queuing a command does not prove that a persistent step consumed it.
+// Only the message returned to DSH from an admitted step becomes evidence.
+export function admitRecovery(decision, saved, legacy) {
+  if (!decision.messages.some(m => m.source?.kind === queued)) return { decision }
+  const messages = []
+  let restored
+  for (const message of decision.messages) {
+    if (message.source?.kind !== queued) messages.push(message)
+    else if (saved && message.id === saved.id && restored === undefined) {
+      messages.push({ ...message, source: { ...message.source, kind: recovery, legacy } })
+      restored = saved.deadline
+    }
+  }
+  // Drop a stale continuation before it reaches a different model. Preserve
+  // genuine input if DSH claimed it together with the queued notice.
+  if (restored === undefined && !messages.some(m => m.source?.kind === 'user')) return { decision: { kind: 'reject' } }
+  return { decision: { ...decision, messages }, restored }
+}
+
+// New notices identify the route as it was when recovery was admitted.
+// Unmarked notices predate admission checks. Accept medium for those only
+// while the complete dedicated provider/model mapping still matches.
+function matchesNotice(config, notice, route) {
+  if (!route?.provider || route.provider !== notice.provider || !isAstra(route.model)) return false
+  if (route.reasoningEffort === persistent) return notice.legacy === undefined || notice.legacy === false
+  if (route.reasoningEffort !== 'medium' && route.reasoningEffort !== undefined) return false
+  return notice.legacy === true || (notice.legacy === undefined && route.provider === config.legacyProvider &&
+    selected(config, route))
+}
+
+// 0.2 notices lack a model id. Look only inside the interrupted turn they
+// reference, since the picker may have changed several times since then.
+function previousModel(events, start, notice, config) {
+  let closed = false, header
+  for (let i = start - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.type === 'turn/end') {
+      if (closed || event.data.turn !== notice.turn || event.data.reason.kind !== 'interrupted') return
+      closed = true
+    } else if (event.type === 'turn/start') {
+      if (closed && event.data.turn === notice.turn && matchesNotice(config, notice, header)) {
+        return header.model
+      }
+      return
+    } else if (closed && !header && event.type === 'request/header') header = event.data.header.config
+  }
+}
 
 // Reuse the host's durable clock and interrupted-turn closer. An inherited
 // prefix or an explicit stop must never become a continuation candidate.
@@ -19,13 +68,22 @@ export async function interrupted(session, config) {
   // Only a header in this turn confirms admission. Tool continuations may
   // reuse it until a selection change or fresh input requires another one.
   let route, changed = false
-  let deadline, at, restored, admitted = false
+  let deadline, at, notice, admitted = false
   function commitStep() {
     if (at === undefined) return
-    deadline = selected(config, route) && route.provider === target.provider
+    // The notice belongs to the step that consumed it. That step can admit
+    // the turn even when a later model switch starts a different clock.
+    let restored
+    if (notice && matchesNotice(config, notice, route) &&
+        (notice.model === route.model || (notice.model === undefined &&
+          previousModel(events, start, notice, config) === route.model))) {
+      admitted = true
+      restored = notice.deadline
+    }
+    notice = undefined
+    deadline = route?.provider === target.provider && route.model === target.model && selected(config, route)
       ? deadlineAt(deadline ?? restored, at)
       : undefined
-    restored = undefined
   }
   for (let i = start + 1; i < end; i++) {
     const event = events[i]
@@ -40,17 +98,15 @@ export async function interrupted(session, config) {
     if (event.type === 'request/header' && at !== undefined) route = event.data.header.config
     if (event.type === 'user/message' && at !== undefined) {
       const source = event.data.source
-      if (source?.kind === 'user' || source?.kind === recovery) route = undefined
-      if (source?.kind === recovery && source.sessionId === session.id && source.provider === target.provider &&
-          source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline)) {
-        restored = source.deadline
-        admitted = true
-      } else if (source?.kind === 'user') admitted = true
+      if (source?.kind === 'user' || source?.kind === recovery || source?.kind === queued) route = undefined
+      if (source?.kind === recovery && source.sessionId === session.id &&
+          source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline)) notice = source
+      if (source?.kind === 'user') admitted = true
     }
   }
   commitStep()
   if (!admitted || !deadline) return
-  return { sessionId: session.id, turn: last.data.turn, deadline, provider: target.provider }
+  return { sessionId: session.id, turn: last.data.turn, deadline, provider: target.provider, model: target.model }
 }
 
 const idle = agent => agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
@@ -73,7 +129,7 @@ export function recoveryCommand(config, primary, current, pending, enabled, agen
       if (!idle(agent)) return { kind: 'error', text: '会话有进行中或排队的任务。' }
       const saved = await interrupted(agent.session, config)
       signal.throwIfAborted()
-      if (!saved || saved.provider !== selection.provider) {
+      if (!saved || saved.provider !== selection.provider || saved.model !== selection.model) {
         return action === 'status'
           ? { kind: 'success', text: '已选择 Astra Persistent。下一项任务会单独计时。' }
           : { kind: 'error', text: '当前路由没有可恢复的意外中断任务。' }
@@ -88,12 +144,12 @@ export function recoveryCommand(config, primary, current, pending, enabled, agen
         return { kind: 'success', text: '上轮意外中断，原截止时间为 ' + new Date(saved.deadline).toISOString() + '。用 /astra recover 继续。' }
       }
       const latest = agent.model.current()
-      if (!idle(agent) || !enabled(agent) || latest.provider !== saved.provider || pending.has(agent)) {
+      if (!idle(agent) || !enabled(agent) || latest.provider !== saved.provider || latest.model !== saved.model || pending.has(agent)) {
         return { kind: 'error', text: '会话或模型已变化，请重新查看 /astra。' }
       }
       const message = {
         id: randomUUID(), role: 'user',
-        source: { kind: recovery, form: 'notice', summary: 'Resume interrupted Astra task', ...saved },
+        source: { kind: queued, form: 'notice', summary: 'Resume interrupted Astra task', ...saved },
         content: [{ type: 'text', text: 'Resume the interrupted task from the last verified state. Check the outcome of any unfinished operation before acting. Do not replay a wait or repeat a side effect blindly.' }],
       }
       pending.set(agent, { id: message.id, ...saved })

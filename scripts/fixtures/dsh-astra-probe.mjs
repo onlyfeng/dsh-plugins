@@ -64,7 +64,69 @@ async function interrupt(ctx, agent, action) {
   }
 }
 
-async function verify(ctx, { sessionId, recover }) {
+async function settingsCheck(ctx) {
+  const settings = ctx.get('settings')
+  const enabled = async (provider, model = route.model) =>
+    (await ctx.llm.resolveModelInfo(provider, model)).reasoning.efforts.some(level => level.id === 'persistent')
+  const modes = async () => Promise.all([
+    enabled(route.provider), enabled(route.provider, route.model + '-fast'), enabled('second'),
+    enabled('incompatible'), enabled('legacy'),
+  ])
+  const descriptor = () => settings.describe().find(item => item.ns === 'task-clock')
+  const save = async patch => {
+    await settings.update('task-clock', patch, descriptor().revision)
+    await [...ctx.get('loader').entries()].find(entry => entry.options.id === 'task-clock').fiber.await()
+  }
+  const original = descriptor().revision
+  assert.deepEqual(await modes(), [true, true, true, false, false])
+  const automatic = await ctx.llm.resolveModelInfo(route.provider, route.model)
+  await save({ astraClock: 'off' })
+  assert.deepEqual(await modes(), [false, false, false, false, false])
+  const originalModel = await ctx.llm.resolveModelInfo(route.provider, route.model)
+  assert.equal(automatic.reasoning.defaultEffort, originalModel.reasoning.defaultEffort)
+  assert.equal(ctx.tools.get('task_clock_now'), undefined)
+  assert.equal(ctx.tools.get('clock_curr_time'), undefined)
+  await save({ provider: route.provider })
+  assert.equal(ctx.tools.get('task_clock_now'), undefined)
+  await save({ model: route.model })
+  assert.ok(ctx.tools.get('task_clock_now'))
+  await save({ astraClock: 'auto' })
+  assert.deepEqual(await modes(), [true, true, true, false, false])
+  const beforeSave = await ctx.llm.resolveModelInfo('second', route.model)
+  await save({ provider: 'second', model: route.model, astraClock: 'local', useModelDefault: true })
+  const afterSave = await ctx.llm.resolveModelInfo('second', route.model)
+  assert.equal(beforeSave.reasoning.defaultEffort, afterSave.reasoning.defaultEffort)
+  assert.deepEqual(await modes(), [false, false, true, false, false])
+  await assert.rejects(settings.update('task-clock', { astraClock: 'auto' }, original))
+  await save({ astraClock: 'auto' })
+  assert.deepEqual(await modes(), [true, true, true, false, false])
+  await save({ astraClock: 'off' })
+  assert.deepEqual(await modes(), [false, false, false, false, false])
+  assert.ok(ctx.tools.get('task_clock_now'))
+  assert.equal(ctx.tools.get('clock_curr_time'), undefined)
+  await save({ astraClock: 'auto' })
+  assert.deepEqual(await modes(), [true, true, true, false, false])
+  assert.equal(ctx.tools.get('task_clock_now'), undefined)
+  assert.ok(ctx.tools.get('clock_curr_time'))
+  await save({ ...route, astraClock: 'local', legacyProvider: 'legacy', useModelDefault: false })
+  assert.deepEqual(await modes(), [true, false, false, false, false])
+}
+
+async function verify(ctx, { sessionId, recover, exerciseSettings }) {
+  // Some rc.2 installs predate Astra in pi-ai's built-in model list.
+  // Gate only on catalog membership, never on our own injected effort.
+  if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
+    const inherited = { ...selection, provider: 'openai' }
+    const handle = await ctx.agents.create({
+      sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: inherited,
+    })
+    try {
+      await run(ctx, handle.agent, 'inherited persistent')
+      handle.agent.model.select({ ...inherited, reasoningEffort: 'medium' })
+      await run(ctx, handle.agent, 'inherited ordinary')
+    } finally { await handle.dispose() }
+  } else if (exerciseSettings) console.log('No inherited Astra catalog entry')
+  if (exerciseSettings) await settingsCheck(ctx)
   const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
   assert.deepEqual(info.reasoning.efforts.map(level => level.id), [...levels, 'persistent'])
   assert.equal(info.reasoning.defaultEffort, 'medium')

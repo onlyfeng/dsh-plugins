@@ -22,12 +22,14 @@ const model = 'gpt-6.3-astra'
 const levels = ['low', 'medium', 'high', 'xhigh', 'max']
 const sessionId = randomUUID()
 const requests = []
+const inherited = []
 
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
-  const i = requests.length
-  requests.push({
+  const list = req.headers['x-astra-fixture'] === 'inherited' ? inherited : requests
+  const i = list === inherited ? 100 + list.length : requests.length
+  list.push({
     path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()),
     credential: req.headers.authorization === 'Bearer fixture',
     routeHeader: req.headers['x-astra-fixture'],
@@ -59,12 +61,17 @@ async function launch(recover) {
   const entry = { id: model, contextWindow: 272000, maxTokens: 128000, reasoningEfforts: Object.fromEntries(levels.map(key => [key, key])) }
   const patch = [
     { id: 'session-title-llm', disabled: true },
-    { id: 'llm-pi-ai', inject: ['astraClockReady'], config: { providers: {
-      example: { ...endpoint, models: [entry, { ...entry, id: 'other' }] },
+    { id: 'llm-pi-ai', ...(recover ? { inject: ['astraClockReady'] } : {}), config: { providers: {
+      openai: { apiKeyEnv: endpoint.apiKeyEnv, baseURL: endpoint.baseURL, headers: { 'x-astra-fixture': 'inherited' } },
+      example: { ...endpoint, models: [entry, { ...entry, id: 'other' }, { ...entry, id: model + '-fast' }] },
+      second: { ...endpoint, models: [entry] },
+      incompatible: { ...endpoint, api: 'openai-completions', models: [entry] },
       legacy: { ...endpoint, models: [{ ...entry, reasoningEfforts: { medium: 'disabled' } }], reasoning: 'medium' },
     } } },
-    { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy' } },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover } }] },
+    recover
+      ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy' } }
+      : { id: 'task-clock', disabled: false },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
@@ -81,6 +88,7 @@ async function launch(recover) {
   if (code !== (recover ? 0 : 74) || (recover && !log.includes('Astra recovery verified'))) {
     throw new Error('Probe exit ' + code + ' after ' + requests.length + ' requests\n' + log.replace(/token=[^\s]+/gi, 'token=redacted'))
   }
+  return log.includes('No inherited Astra catalog entry')
 }
 
 try {
@@ -96,8 +104,23 @@ try {
   }))
   writeFileSync(join(profile, 'cordis.yml'), '[]\n')
   copyFileSync(new URL('./fixtures/dsh-astra-probe.mjs', import.meta.url), join(profile, 'probe.mjs'))
-  await launch(false)
+  const skipInherited = await launch(false)
   await launch(true)
+  assert.equal(inherited.length, skipInherited ? 0 : 2)
+  for (const request of inherited) {
+    assert.equal(request.credential, true)
+    assert.equal(request.path, '/v1/responses')
+    assert.equal(request.body.model, model)
+  }
+  if (skipInherited) console.log('No inherited Astra catalog entry. Verifying explicit Responses routes only.')
+  else {
+    const [persistent, ordinary] = inherited.map(request => request.body)
+    assert.equal(persistent.reasoning.effort, 'disabled')
+    assert.equal(persistent.input.some(item => item.type === 'configuration_update'), false)
+    assert.match(JSON.stringify(persistent.input.at(-1)), /<persistent_mode>/)
+    assert.doesNotMatch(JSON.stringify(ordinary.input), /<persistent_mode>/)
+    assert.equal(ordinary.reasoning.effort, 'medium')
+  }
   const expected = ['disabled', 'disabled', 'disabled', ...levels, 'medium', 'medium', 'disabled', 'medium', 'medium',
     ...Array(14).fill('disabled')]
   assert.deepEqual(requests.map(r => r.body.reasoning?.effort), expected)
@@ -127,7 +150,7 @@ try {
   assert.notEqual(deadlines[22], deadlines[23])
   assert.equal(deadlines.at(-3), deadlines.at(-2))
   assert.notEqual(deadlines.at(-1), deadlines.at(-2))
-  console.log('Astra verified with DSH ' + version + ' across two processes and ' + requests.length + ' local Responses requests.')
+  console.log('Astra verified with DSH ' + version + ' across two processes and ' + (requests.length + inherited.length) + ' local Responses requests.')
 } finally {
   server.closeAllConnections()
   server.close()
