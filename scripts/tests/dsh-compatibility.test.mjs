@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import semver from 'semver'
-import { profileSandbox } from '../profile-sandbox.mjs'
+import { optionalPluginsFor, profileSandbox } from '../profile-sandbox.mjs'
 
 test('profile cleanup detaches package junctions even after partial setup', t => {
   const source = mkdtempSync(join(tmpdir(), 'dsh-fixture-'))
@@ -25,6 +25,18 @@ test('profile cleanup detaches package junctions even after partial setup', t =>
 const original = ['forge-gitlab', 'forge-gitlab-project', 'ocr-team', 'team-coop', 'web-search-gateway']
 const optional = ['image-generate', 'session-header', 'task-clock']
 const manifest = key => JSON.parse(readFileSync(new URL(`../../packages/${key}/package.json`, import.meta.url)))
+
+test('smoke coverage excludes only the clock after 0.3.0 within the 0.3 series', () => {
+  for (const version of ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0']) {
+    assert.deepEqual(optionalPluginsFor(version).sort(), [...optional].sort(), version)
+  }
+  for (const version of ['0.3.1-rc.1', '0.3.1', '0.3.9']) {
+    assert.deepEqual(optionalPluginsFor(version).sort(), ['image-generate', 'session-header'], version)
+  }
+  for (const version of ['0.2.2-rc.5', '0.3.0-rc.1', '0.4.0-rc.1', '0.4.0']) {
+    assert.deepEqual(optionalPluginsFor(version), [], version)
+  }
+})
 
 // DSH includes prereleases in comparisons, even when the upper bound is stable.
 for (const key of [...original, ...optional]) {

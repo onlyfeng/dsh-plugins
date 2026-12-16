@@ -6,7 +6,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import semver from 'semver'
-import { profileSandbox } from './profile-sandbox.mjs'
+import { optionalPluginsFor, profileSandbox } from './profile-sandbox.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const packages = ['forge-gitlab', 'forge-gitlab-project', 'ocr-team', 'team-coop', 'web-search-gateway']
@@ -20,9 +20,7 @@ const forge = '@deepseek-ai/dsh-experimental-forge-bundle'
 const forgeDir = dirname(require.resolve(forge + '/package.json'))
 const hasBuiltin = readFileSync(join(forgeDir, 'cordis.patch.yml'), 'utf8').includes('@deepseek-ai/dsh-forge-gitlab')
 const installedModules = process.argv[3] && resolve(process.argv[3])
-const optional = ['session-header', 'task-clock', 'image-generate']
-// An incompatible manifest on a supported host must fail, never silently remove a test.
-const enabled = semver.lt(version, '0.3.0-rc.2') ? [] : optional.filter(key =>
+const enabled = optionalPluginsFor(version).filter(key =>
   !installedModules || existsSync(join(installedModules, '@onlyfeng/dsh-' + key, 'package.json')))
 const webOnlyChat = semver.gte(version, '0.3.0-rc.3')
 
