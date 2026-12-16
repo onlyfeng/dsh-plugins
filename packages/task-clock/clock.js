@@ -3,6 +3,15 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 const hour = 3_600_000
 export const maxSleepMs = 12 * hour
+const budgetMs = 24 * hour
+
+// Live requests and recovery fold the same durable step timestamps.
+export function deadlineAt(previous, at) {
+  if (!Number.isSafeInteger(previous) || previous > at + budgetMs || at >= previous - maxSleepMs) {
+    return at + budgetMs
+  }
+  return previous
+}
 
 export function guidance(prefix) {
   return [
@@ -21,19 +30,22 @@ export function createClock(now = Date.now) {
     active.delete(agent)
   }
 
-  function prepare(agent, signal) {
+  function prepare(agent, signal, at = now(), restored) {
     if (!agent || signal.aborted) return
-    const at = now()
     let turn = active.get(agent)
     if (turn?.signal !== signal) {
       finish(agent)
-      turn = { signal, anchor: at, input: new AbortController() }
+      turn = { signal, until: restored, input: new AbortController(), notified: new Set() }
       active.set(agent, turn)
     }
     if (turn.input.signal.aborted) turn.input = new AbortController()
-    if (at - turn.anchor >= 12 * hour) turn.anchor = at
-    turn.deadline = new Date(turn.anchor + 24 * hour).toISOString()
-    turn.time = new Date(at).toISOString()
+    const until = deadlineAt(turn.until, at)
+    if (!turn.time || until !== turn.until || at < turn.tick || at - turn.tick >= 1000) {
+      turn.tick = at
+      turn.time = new Date(at).toISOString()
+      turn.until = until
+      turn.deadline = new Date(until).toISOString()
+    }
     return turn
   }
 
@@ -43,27 +55,44 @@ export function createClock(now = Date.now) {
     return turn
   }
 
-  function read(agent) {
-    return JSON.stringify({ current_time: new Date(now()).toISOString(), deadline: current(agent).deadline })
+  function read(agent, astra = false) {
+    const time = new Date(now()).toISOString()
+    return JSON.stringify({ [astra ? 'current' : 'current_time']: time, deadline: current(agent).deadline })
   }
 
-  async function sleep(agent, duration, signal) {
+  async function sleep(agent, duration, signal, astra = false) {
     const turn = current(agent)
     if (!Number.isInteger(duration) || duration < 1 || duration > maxSleepMs) {
       throw new RangeError('duration_ms must be an integer from 1 to ' + maxSleepMs)
     }
-    if (agent.inbox?.nextStep?.length) turn.input.abort()
-    const wake = AbortSignal.any([signal, turn.signal, turn.input.signal])
+    // A follow-up stays queued for the entire turn. Remember delivered wakes
+    // by message id even when DSH rebuilds its inbox projection.
+    const queued = () => agent.inbox?.nextTurn ?? []
+    const key = message => message.id ?? message
+    const input = turn.input
+    if (agent.inbox?.nextStep?.length || queued().some(m => !turn.notified.has(key(m)))) input.abort()
+    const wake = AbortSignal.any([signal, turn.signal, input.signal])
     const start = performance.now()
     try {
       await delay(duration, undefined, { signal: wake })
     } catch (error) {
       if (!wake.aborted) throw error
     }
+    const elapsed_ms = Math.round(performance.now() - start)
+    const time = new Date(now()).toISOString()
+    if (input.signal.aborted && turn.input === input) {
+      turn.notified = new Set(queued().map(key))
+      turn.input = new AbortController()
+    }
+    if (astra) {
+      signal.throwIfAborted()
+      turn.signal.throwIfAborted()
+      if (active.get(agent) !== turn) throw new Error('Task clock is inactive')
+      return JSON.stringify({ reason: wake.aborted ? 'input' : 'elapsed', elapsed_ms, current: time, deadline: turn.deadline })
+    }
     return JSON.stringify({
       status: wake.aborted ? 'interrupted' : 'completed',
-      elapsed_ms: Math.round(performance.now() - start),
-      current_time: new Date(now()).toISOString(),
+      elapsed_ms, current_time: time,
     })
   }
 
@@ -74,18 +103,18 @@ export function createClock(now = Date.now) {
   }
 }
 
-export function createTools(clock, prefix) {
+export function createTools(clock, prefix, astra = false) {
   if (!/^[a-z][a-z0-9_]{0,39}$/.test(prefix)) throw new Error('Invalid task clock tool prefix')
   const output = {
     schema: { type: 'string' },
     render: (_args, text) => [{ type: 'text', text }],
   }
   return [{
-    name: prefix + '_now',
+    name: prefix + (astra ? '_curr_time' : '_now'),
     description: 'Read UTC time and this task’s local deadline.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output,
-    async execute(_args, { agent }) { return clock.read(agent) },
+    async execute(_args, { agent }) { return clock.read(agent, astra) },
   }, {
     name: prefix + '_sleep',
     description: 'Wait for duration_ms or a new message and report elapsed time and UTC.',
@@ -94,6 +123,6 @@ export function createTools(clock, prefix) {
       properties: { duration_ms: { type: 'integer', minimum: 1, maximum: maxSleepMs } },
     },
     output,
-    execute({ duration_ms }, { agent, signal }) { return clock.sleep(agent, duration_ms, signal) },
+    execute({ duration_ms }, { agent, signal }) { return clock.sleep(agent, duration_ms, signal, astra) },
   }]
 }

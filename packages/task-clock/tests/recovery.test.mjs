@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { interrupted, recoveryCommand } from '../recovery.js'
+import { maxSleepMs as half } from '../clock.js'
+
+const day = 2 * half
+const config = { provider: 'example', model: 'gpt-6.3-astra', astraClock: 'local', legacyProvider: 'legacy' }
+const route = { provider: config.provider, model: config.model, reasoningEffort: 'persistent' }
+const normal = { ...route, reasoningEffort: 'high' }
+const start = (turn = 1) => ({ type: 'turn/start', data: { turn } })
+const end = (kind = 'interrupted', turn = 1) => ({ type: 'turn/end', data: { turn, reason: { kind } } })
+const step = time => ({ type: 'step/start', time })
+const user = (source = { kind: 'user' }) => ({ type: 'user/message', data: { source } })
+const header = (config = route) => ({ type: 'request/header', data: { header: { config } } })
+const log = [start(), step(10), user(), header(), step(half + 9), end()]
+
+function session(events = log, inheritedEventCount = 0) {
+  return {
+    id: 's', inheritedEventCount,
+    readEvents: async from => events.slice(from),
+    requestHeader: () => events.findLast(e => e.type === 'request/header')?.data.header,
+  }
+}
+
+test('recovery requires an interrupted, admitted turn owned by this session', async () => {
+  const original = { sessionId: 's', turn: 1, deadline: day + 10, provider: route.provider }
+  assert.deepEqual(await interrupted(session(), config), original)
+  assert.equal(await interrupted(session(log, log.length), config), undefined)
+  for (const last of ['aborted', 'completed', 'error', 'blocked', 'forked', 'max-tokens']) {
+    assert.equal(await interrupted(session([...log.slice(0, -1), end(last)]), config), undefined)
+  }
+  for (const events of [[], [start(), end()], [start(), step(10), header(), end()],
+    [start(), step(10), user(), header(normal), end()], [start(), step(NaN), user(), header(), end()],
+    [...log, start(2)], [...log, start(2), end('interrupted', 2)]]) {
+    assert.equal(await interrupted(session(events), config), undefined)
+  }
+})
+
+test('recovery never borrows a previous turn or pre-switch header for new input', async () => {
+  const previous = [start(), step(10), user(), header(), end('completed'), start(2)]
+  const changed = { type: 'model/selection', data: normal }
+  for (const next of [
+    [step(20), user()],
+    [changed, step(20), user()],
+    [step(20), user(), header(), changed, step(30)],
+    [step(20), user(), header(), step(30), user()],
+  ]) {
+    assert.equal(await interrupted(session([...previous, ...next, end('interrupted', 2)]), config), undefined)
+  }
+})
+
+test('recovery folds sparse headers, renewals, changes of effort and interrupted continuations', async () => {
+  const recover = async events => (await interrupted(session(events), config))?.deadline
+  assert.equal(await recover([start(), step(10), user(), header(), step(half + 10), end()]), day + half + 10)
+  const previous = [start(), step(10), user(), header(), end('completed'), start(2)]
+  assert.equal(await recover([...previous, step(20), user(), header(), end('interrupted', 2)]), day + 20)
+  assert.equal(await recover([...previous, step(20), user(), step(40), header(normal), step(50), step(70), header(),
+    end('interrupted', 2)]), day + 70)
+  const resume = { kind: 'astra-recovery', turn: 1, deadline: day + 10, provider: 'example', sessionId: 's' }
+  const restored = source => recover([...log, start(2), step(100), user(source), header(), end('interrupted', 2)])
+  assert.equal(await restored(resume), day + 10)
+  for (const patch of [{ sessionId: 'other' }, { turn: 0 }, { provider: 'other' }, { deadline: 'malformed' }]) {
+    assert.equal(await restored({ ...resume, ...patch }), undefined)
+  }
+})
+
+test('status is read-only and recovery queues a single explicit continuation with no tool replay', async () => {
+  const sent = [], pending = new WeakMap()
+  const agent = {
+    session: session(), model: { current: () => route }, status: 'idle',
+    inbox: { nextStep: [], nextTurn: [] }, followup: msg => sent.push(msg),
+  }
+  const agents = { turnBoundaryOf: () => ({ lastTurn: 1, openTurnStartSeq: null }) }
+  const cmd = recoveryCommand(config, () => true, () => undefined, pending, () => true, agents)
+  const invoke = rawInput => cmd.handler({ agent, rawInput, signal: new AbortController().signal })
+  assert.match((await invoke('')).text, /\/astra recover/)
+  assert.equal(sent.length, 0)
+  agent.inbox.nextTurn.push({})
+  assert.equal((await invoke('recover')).kind, 'error')
+  agent.inbox.nextTurn.length = 0
+  const results = await Promise.all([invoke('recover'), invoke('recover')])
+  assert.deepEqual(results.map(r => r.kind), ['success', 'error'])
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].source.deadline, day + 10)
+  assert.equal(sent[0].content[0].type, 'text')
+  assert.equal(pending.get(agent).id, sent[0].id)
+})
+
+test('a delayed recovery cannot replay a turn after another recovery has finished', async () => {
+  const sent = [], pending = new WeakMap()
+  const delayed = Promise.withResolvers()
+  const agent = {
+    session: session(), model: { current: () => route }, status: 'idle',
+    inbox: { nextStep: [], nextTurn: [] }, followup: msg => sent.push(msg),
+  }
+  let reads = 0, lastTurn = 1
+  agent.session.readEvents = async () => ++reads === 1 ? log : delayed.promise
+  const agents = { turnBoundaryOf: () => ({ lastTurn, openTurnStartSeq: null }) }
+  const cmd = recoveryCommand(config, () => true, () => undefined, pending, () => true, agents)
+  const invoke = () => cmd.handler({ agent, rawInput: 'recover', signal: new AbortController().signal })
+  const first = invoke(), stale = invoke()
+  assert.equal((await first).kind, 'success')
+  // The original continuation has already run and returned to idle.
+  lastTurn++
+  pending.delete(agent)
+  delayed.resolve(log)
+  assert.equal((await stale).kind, 'error')
+  assert.equal(sent.length, 1)
+})

@@ -1,7 +1,7 @@
 {
   "name": "@onlyfeng/dsh-task-clock",
-  "version": "0.1.0",
-  "description": "Expose a rolling UTC deadline and interruptible waits to one selected model.",
+  "version": "0.2.0",
+  "description": "A scoped task clock with opt-in local GPT-6.3 Astra Persistent for DSH Responses routes.",
   "type": "module",
   "license": "MIT",
   "author": "onlyfeng",

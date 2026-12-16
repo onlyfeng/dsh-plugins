@@ -21,6 +21,7 @@
 
 - DSH 0.3 的「变更请求与工作树」已内置 GitLab。仅使用项目 MR 选择器时可直接搭配内置提供方。需要本仓库的主机白名单和讨论写入控制时，按[提供方切换说明](packages/forge-gitlab/README.md#在-desktop-中使用)操作。
 - `team-coop` 按当前会话和角色提供工具。已有会话切换预设后，新一轮工具列表会随之变化。
+- [任务时钟](packages/task-clock) 从 `0.2.0` 起可为指定的 GPT-6.3 Astra Responses 模型增加 `Persistent` 档位。需要显式启用，支持本机读时、可中断等待和恢复意外中断任务的预算。
 - 搜索网关保留原配置。DSH 判断 `engines.dsh` 时包含预发布版本，`<0.3.0` 也会匹配 `0.3.0-rc.x`。需要排除整个 0.3 系列时使用 `<0.3.0-0`。
 
 ### 本机兼容性验证
@@ -33,6 +34,8 @@ node scripts/verify-dsh-profile.mjs "$(npm root -g)/@deepseek-ai/dsh"
 ```
 
 默认检查工作区源码。把已安装原有五个插件的 profile 的 `node_modules` 路径作为第二个参数传入，可复验这五个插件和其中已安装的三个可选插件。
+
+在 DSH `0.3.0-rc.2` 上还可运行 `node scripts/verify-astra-profile.mjs "$(npm root -g)/@deepseek-ai/dsh"`。该脚本通过本地 Responses 服务检查档位、工具权限、插话、停止和跨进程恢复。
 
 ## 发布约定
 
