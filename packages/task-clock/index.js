@@ -1,17 +1,33 @@
 import { randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
 import { createClock, createTools, guidance } from './clock.js'
+import { applyAstra } from './astra.js'
 
 export const name = 'task-clock'
 export const inject = ['tools', 'systemPrompt']
 export const Config = z.object({
   provider: z.string(),
   model: z.string(),
-  toolPrefix: z.string().default('task_clock'),
+  toolPrefix: z.string(),
+  astraClock: z.union(['off', 'local']).default('off'),
+  legacyProvider: z.string(),
 })
 
-export function apply(ctx, { provider, model, toolPrefix = 'task_clock' }) {
-  if (!provider.trim() || !model.trim()) throw new Error('Task clock needs a provider and model')
+export function apply(ctx, config) {
+  const { provider, model, toolPrefix = 'task_clock' } = config
+  if (config.astraClock === 'local') {
+    try {
+      applyAstra(ctx, config)
+    } catch (error) {
+      // A bad local model, prefix or name collision must not prevent the
+      // pi-ai plugin from serving every other provider in this profile.
+      ctx.logger.warn('Local Astra Persistent unavailable. Keeping pi-ai defaults. ' + error.message)
+    }
+    ctx.provide('astraClockReady', Object.freeze({}))
+    return
+  }
+  if (!provider?.trim() || !model?.trim()) throw new Error('Task clock needs a provider and model')
+  if (config.legacyProvider) throw new Error('legacyProvider requires astraClock set to local')
   const selected = value => value?.provider === provider && value.model === model
   const clock = createClock()
   const tools = createTools(clock, toolPrefix)

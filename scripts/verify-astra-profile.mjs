@@ -1,0 +1,135 @@
+// Real DSH, synthetic Responses traffic. No profile or credentials from the user's home.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const install = process.argv[2] ?? process.env.DSH_INSTALL_DIR
+if (!install) throw new Error('Pass the installed @deepseek-ai/dsh directory.')
+const cli = resolve(install, 'lib/bin.js')
+const version = JSON.parse(readFileSync(resolve(install, 'package.json'), 'utf8')).version
+assert.equal(version, '0.3.0-rc.2')
+const source = process.argv[3] ? resolve(process.argv[3]) : fileURLToPath(new URL('../packages/task-clock', import.meta.url))
+const root = mkdtempSync(join(tmpdir(), 'dsh-astra-'))
+const profile = join(root, 'profiles', 'probe')
+const cwd = join(root, 'checkout')
+const model = 'gpt-6.3-astra'
+const levels = ['low', 'medium', 'high', 'xhigh', 'max']
+const sessionId = randomUUID()
+const requests = []
+
+const server = createServer(async (req, res) => {
+  const chunks = []
+  for await (const chunk of req) chunks.push(chunk)
+  const i = requests.length
+  requests.push({
+    path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()),
+    credential: req.headers.authorization === 'Bearer fixture',
+    routeHeader: req.headers['x-astra-fixture'],
+  })
+  if (i === 16) {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'Unsupported reasoning effort: disabled' } }))
+    return
+  }
+  const item = [0, 1, 13, 15, 18, 20, 21].includes(i)
+    ? { type: 'function_call', id: 'fc_' + i, call_id: 'call_' + i, name: i ? 'clock_sleep' : 'clock_curr_time',
+        arguments: i ? JSON.stringify({ duration_ms: i === 1 || i === 21 ? 10 : 30000 }) : '{}' }
+    : { type: 'message', id: 'msg_' + i, role: 'assistant', content: [{ type: 'output_text', text: 'done', annotations: [] }] }
+  const id = 'resp_' + i
+  const frames = [
+    { type: 'response.created', response: { id } },
+    { type: 'response.output_item.added', output_index: 0, item },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id, status: 'completed', output: [item],
+      usage: { input_tokens: 30, output_tokens: 4, total_tokens: 34 } } },
+  ]
+  res.writeHead(200, { 'content-type': 'text/event-stream' })
+  res.end(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join(''))
+})
+
+async function launch(recover) {
+  const endpoint = { api: 'openai-responses', apiKeyEnv: 'DSH_PROBE_KEY', baseURL: 'http://127.0.0.1:' + server.address().port + '/v1',
+    headers: { 'x-astra-fixture': 'preserved' } }
+  const entry = { id: model, contextWindow: 272000, maxTokens: 128000, reasoningEfforts: Object.fromEntries(levels.map(key => [key, key])) }
+  const patch = [
+    { id: 'session-title-llm', disabled: true },
+    { id: 'llm-pi-ai', inject: ['astraClockReady'], config: { providers: {
+      example: { ...endpoint, models: [entry, { ...entry, id: 'other' }] },
+      legacy: { ...endpoint, models: [{ ...entry, reasoningEfforts: { medium: 'disabled' } }], reasoning: 'medium' },
+    } } },
+    { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy' } },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover } }] },
+  ]
+  writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
+  const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
+  for (const key of Object.keys(env)) {
+    if (/TOKEN|SECRET|PASSWORD|API_KEY|PROXY|^DSH_PROBE_KEY$/i.test(key)) delete env[key]
+  }
+  env.DSH_PROBE_KEY = 'fixture'
+  const child = spawn(process.execPath, [cli, '--profile', 'probe', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
+    env, cwd, timeout: 60000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let log = ''
+  for (const pipe of [child.stdout, child.stderr]) pipe.on('data', chunk => { log += chunk.toString() })
+  const [code] = await once(child, 'close')
+  if (code !== (recover ? 0 : 74) || (recover && !log.includes('Astra recovery verified'))) {
+    throw new Error('Probe exit ' + code + ' after ' + requests.length + ' requests\n' + log.replace(/token=[^\s]+/gi, 'token=redacted'))
+  }
+}
+
+try {
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  mkdirSync(cwd)
+  mkdirSync(join(profile, 'node_modules', '@onlyfeng'), { recursive: true })
+  symlinkSync(source, join(profile, 'node_modules', '@onlyfeng/dsh-task-clock'), 'junction')
+  const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@onlyfeng/dsh-task-clock']
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-probe', private: true, dependencies: { '@onlyfeng/dsh-task-clock': 'link:' + source.replaceAll('\\', '/') },
+    dsh: { profile: { bundles } },
+  }))
+  writeFileSync(join(profile, 'cordis.yml'), '[]\n')
+  copyFileSync(new URL('./fixtures/dsh-astra-probe.mjs', import.meta.url), join(profile, 'probe.mjs'))
+  await launch(false)
+  await launch(true)
+  const expected = ['disabled', 'disabled', 'disabled', ...levels, 'medium', 'medium', 'disabled', 'medium', 'medium',
+    ...Array(14).fill('disabled')]
+  assert.deepEqual(requests.map(r => r.body.reasoning?.effort), expected)
+  const deadlines = requests.map(({ path, body, credential, routeHeader }, i) => {
+    assert.equal(path, '/v1/responses')
+    assert.equal(credential, true)
+    assert.equal(routeHeader, 'preserved')
+    assert.equal(body.model, model)
+    const names = body.tools?.map(t => t.name) ?? []
+    const active = expected[i] === 'disabled'
+    assert.equal(names.includes('clock_curr_time'), active)
+    assert.equal(names.includes('clock_sleep'), active && i !== 17)
+    assert.equal(JSON.stringify(body.input).split('<persistent_mode>').length - 1, Number(active))
+    if (!active) return
+    const tail = body.input.at(-1)
+    assert.equal(tail.role, 'developer')
+    assert.equal(tail.content.includes('clock_sleep'), i !== 17)
+    assert.match(tail.content, /<current_time_reminder>/)
+    const deadline = /The task deadline is (.+Z)\./.exec(tail.content)?.[1]
+    assert.ok(deadline)
+    return deadline
+  })
+  assert.equal(new Set(deadlines.slice(0, 3)).size, 1)
+  assert.equal(deadlines[13], deadlines[14])
+  assert.notEqual(deadlines[14], deadlines[15])
+  assert.equal(new Set(deadlines.slice(20, 23)).size, 1)
+  assert.notEqual(deadlines[22], deadlines[23])
+  assert.equal(deadlines.at(-3), deadlines.at(-2))
+  assert.notEqual(deadlines.at(-1), deadlines.at(-2))
+  console.log('Astra verified with DSH ' + version + ' across two processes and ' + requests.length + ' local Responses requests.')
+} finally {
+  server.closeAllConnections()
+  server.close()
+  rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+}

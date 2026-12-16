@@ -1,1 +1,1 @@
-{"meta":{"title":"任务时钟与可中断等待","description":"为指定模型提供 UTC 时钟、滚动期限和可由新消息中断的等待工具。"}}
+{"meta":{"title":"任务时钟与可中断等待","description":"为指定模型提供 UTC 时钟，或在 Responses 路由中启用 GPT-6.3 Astra 持续模式。"}}
