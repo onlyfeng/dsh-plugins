@@ -26,7 +26,7 @@ importers:
   packages/image-generate:
     dependencies:
       '@deepseek-ai/dsh-tools':
-        specifier: '>=0.3.0-rc.2 <0.4.0-0'
+        specifier: '>=0.3.0-rc.2 <=0.3.0'
         version: 0.3.0-rc.2(e87f0017715d241c003567cd2bacb003)
       '@deepseek-ai/schemastery':
         specifier: 3.19.0

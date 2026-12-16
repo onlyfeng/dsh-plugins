@@ -37,7 +37,7 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.2 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.2 <=0.3.0"
   },
   "dsh": {
     "bundle": {
@@ -48,7 +48,7 @@
     "@deepseek-ai/schemastery": "3.19.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <0.4.0-0"
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <=0.3.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-tools": {

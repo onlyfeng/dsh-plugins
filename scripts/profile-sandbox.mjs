@@ -7,8 +7,8 @@ import semver from 'semver'
 // range must fail verification on a supported host instead of hiding a test.
 export function optionalPluginsFor(version) {
   if (!semver.satisfies(version, '>=0.3.0-rc.2 <0.4.0-0', { includePrerelease: true })) return []
-  const plugins = ['session-header', 'image-generate']
-  if (semver.lte(version, '0.3.0')) plugins.push('task-clock')
+  const plugins = ['session-header']
+  if (semver.lte(version, '0.3.0')) plugins.push('image-generate', 'task-clock')
   return plugins
 }
 

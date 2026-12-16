@@ -26,12 +26,12 @@ const original = ['forge-gitlab', 'forge-gitlab-project', 'ocr-team', 'team-coop
 const optional = ['image-generate', 'session-header', 'task-clock']
 const manifest = key => JSON.parse(readFileSync(new URL(`../../packages/${key}/package.json`, import.meta.url)))
 
-test('smoke coverage excludes only the clock after 0.3.0 within the 0.3 series', () => {
+test('smoke coverage keeps the session header after 0.3.0 within the 0.3 series', () => {
   for (const version of ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0']) {
     assert.deepEqual(optionalPluginsFor(version).sort(), [...optional].sort(), version)
   }
   for (const version of ['0.3.1-rc.1', '0.3.1', '0.3.9']) {
-    assert.deepEqual(optionalPluginsFor(version).sort(), ['image-generate', 'session-header'], version)
+    assert.deepEqual(optionalPluginsFor(version), ['session-header'], version)
   }
   for (const version of ['0.2.2-rc.5', '0.3.0-rc.1', '0.4.0-rc.1', '0.4.0']) {
     assert.deepEqual(optionalPluginsFor(version), [], version)
@@ -52,13 +52,20 @@ for (const key of [...original, ...optional]) {
       assert.ok(allows(version), version)
     }
     for (const version of ['0.3.1-rc.1', '0.3.1']) {
-      assert.equal(allows(version), key !== 'task-clock', version)
+      assert.equal(allows(version), !['task-clock', 'image-generate'].includes(key), version)
     }
     for (const version of ['0.4.0-0', '0.4.0-rc.1', '0.4.0', '1.0.0']) {
       assert.equal(allows(version), false, version)
     }
-    if (key === 'image-generate') {
-      assert.equal(plugin.peerDependencies['@deepseek-ai/dsh-tools'], plugin.engines.dsh)
-    }
   })
 }
+
+test('image generation accepts the same DSH and npm tools peer versions', () => {
+  const plugin = manifest('image-generate')
+  const tools = plugin.peerDependencies['@deepseek-ai/dsh-tools']
+  for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0',
+    '0.3.1-0', '0.3.1-rc.1', '0.3.1', '0.4.0-rc.1', '0.4.0']) {
+    assert.equal(semver.satisfies(version, tools),
+      semver.satisfies(version, plugin.engines.dsh, { includePrerelease: true }), version)
+  }
+})
