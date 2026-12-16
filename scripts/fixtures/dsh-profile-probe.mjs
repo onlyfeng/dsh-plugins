@@ -11,10 +11,10 @@ export const inject = [
   'commands', 'web', 'sessions', 'sessionQuery', 'workingDirectory',
 ]
 
-export function apply(ctx, { builtin, enabled = [], webOnlyChat }) {
+export function apply(ctx, config) {
   const exit = ctx.get('appExit')
   ctx.effect(() => ctx.get('appReady').onReady(() => {
-    verify(ctx, builtin, enabled, webOnlyChat).then(() => {
+    verify(ctx, config).then(() => {
       console.log('DSH plugins verified')
       exit(0)
     }, error => {
@@ -100,7 +100,7 @@ async function checkPreset(ctx, agent, preset, builtin, signal) {
   }
 }
 
-async function checkClock(ctx, agent, preset, signal) {
+async function checkClock(ctx, agent, preset, signal, filteredClockPrompt) {
   const modelSelection = { provider: 'fixture', model: 'long-task' }
   assert.equal(ctx.tools.get('task_clock_now', agent), undefined)
   agent.model.select(modelSelection)
@@ -110,11 +110,13 @@ async function checkClock(ctx, agent, preset, signal) {
     return sections.find(section => section.name === 'task-clock')?.text ?? ''
   }
   const standard = preset === 'standard'
+  const instructions = filteredClockPrompt ? await prompt() : ''
   for (const name of ['task_clock_now', 'task_clock_sleep']) {
     assert.equal(!!ctx.tools.get(name, agent), standard, name + ' in ' + preset)
-    assert.equal((await prompt()).includes(name), standard, name + ' prompt in ' + preset)
+    if (filteredClockPrompt) assert.equal(instructions.includes(name), standard, name + ' prompt in ' + preset)
   }
-  if (standard) {
+  // Older installations expose these tools but their prompts predate scoped guidance.
+  if (standard && filteredClockPrompt) {
     const lift = agent.ctx.tools.restrict({ allow: ['task_clock_now'] })
     try {
       const text = await prompt()
@@ -124,7 +126,7 @@ async function checkClock(ctx, agent, preset, signal) {
   }
 }
 
-async function verify(ctx, builtin, enabled, webOnlyChat) {
+async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPrompt }) {
   if (enabled.includes('session-header')) {
     const request = { provider: 'fixture', baseURL: 'https://models.example.test/api', sessionId: 'example' }
     const headers = new Headers()
@@ -146,7 +148,7 @@ async function verify(ctx, builtin, enabled, webOnlyChat) {
     })
     try {
       if (enabled.includes('task-clock') && (preset === 'chat' || preset === 'standard')) {
-        await checkClock(ctx, handle.agent, preset, signal)
+        await checkClock(ctx, handle.agent, preset, signal, filteredClockPrompt)
       }
       if (preset === 'chat') {
         const { agent } = handle
