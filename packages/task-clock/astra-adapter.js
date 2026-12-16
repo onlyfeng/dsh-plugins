@@ -210,6 +210,12 @@ export function intercept(ctx, config, runtime) {
     }
     bind()
     child.on('llm/adapters-updated', bind, { prepend: true })
+    // Editing a pi-ai model list can leave the adapter registration unchanged.
+    // Let all provider rows apply the edit before checking the original steps.
+    child.on('loader/volatile-update', paths => {
+      if (!paths.some(([key]) => key === 'providers' || key === 'models')) return
+      queueMicrotask(() => { if (!released) runtime.prune() })
+    }, { global: true })
     notify = refresh
     inspect = checks
     refresh()

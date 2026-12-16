@@ -54,7 +54,7 @@ function host(input = config) {
   const child = {
     llm: { adapters },
     effect(setup) { hooks['binding/dispose'] = setup() },
-    on(key, fn) { hooks['binding/' + key] = fn },
+    on(key, fn, options) { hooks[(options?.global ? 'global/' : 'binding/') + key] = fn },
     emit(key) { hooks['binding/' + key]?.() },
   }
   const ctx = {
@@ -256,28 +256,37 @@ test('only active steps admit queued recovery notices after a model reconfigurat
   }
 })
 
-test('pinning a model wakes waits only on routes that lose Persistent', async () => {
-  const { hooks, raw, agent, step, routes } = host({})
-  const fast = { ...active, model: active.model + '-fast' }
-  const profile = routes.get(active.provider)
-  const [entry] = profile.piProvider.getModels()
-  profile.piProvider.getModels = () => [entry, { ...entry, id: fast.model }]
-  const removed = agent('removed'), kept = agent('kept', fast)
-  const before = await step(removed)
-  const after = await step(kept, fast)
-  const [read, sleep] = hooks.tools.getAll(removed)
-  const wait = sleep.execute({ duration_ms: 2000 }, { agent: removed, signal: before.signal })
-  const turn = { agent: kept, signal: after.signal }
-  const old = JSON.parse(await read.execute({}, turn)).deadline
-  Object.assign(raw, Config({ ...config, model: fast.model }))
-  hooks['loader/volatile-update']()
-  await assert.rejects(wait, /inactive/)
-  assert.equal(JSON.parse(await read.execute({}, turn)).deadline, old)
-  const remaining = sleep.execute({ duration_ms: 2000 }, turn)
-  hooks['binding/dispose']()
-  await assert.rejects(remaining, /inactive/)
-  hooks.dispose()
-})
+for (const change of ['pin', 'providers', 'models']) {
+  test(`a ${change} edit ends waits only on routes that lose Persistent`, async () => {
+    const { hooks, raw, agent, step, routes, reload } = host({})
+    const fast = { ...active, model: active.model + '-fast' }
+    const profile = routes.get(active.provider)
+    const [entry] = profile.piProvider.getModels()
+    profile.piProvider.getModels = () => [entry, { ...entry, id: fast.model }]
+    const removed = agent('removed', fast), kept = agent('kept')
+    const before = await step(removed, fast)
+    const after = await step(kept)
+    const [read, sleep] = hooks.tools.getAll(removed)
+    const wait = sleep.execute({ duration_ms: 2000 }, { agent: removed, signal: before.signal })
+    const turn = { agent: kept, signal: after.signal }
+    const deadline = JSON.parse(await read.execute({}, turn)).deadline
+    if (change === 'pin') {
+      Object.assign(raw, Config(config))
+      hooks['loader/volatile-update']()
+    } else {
+      // A provider row can publish new profiles after our listener, without an adapter event.
+      hooks['global/loader/volatile-update']([[change]])
+      reload(profiles())
+    }
+    await assert.rejects(wait, /inactive/)
+    assert.equal(hooks.tools.get('clock_sleep', removed), undefined)
+    assert.equal(JSON.parse(await read.execute({}, turn)).deadline, deadline)
+    const remaining = sleep.execute({ duration_ms: 2000 }, turn)
+    hooks['binding/dispose']()
+    await assert.rejects(remaining, /inactive/)
+    hooks.dispose()
+  })
+}
 
 test('changing the live scope drops stale efforts without sending them as ordinary requests', async () => {
   const { adapter, raw, step, agent, hooks } = host({})
