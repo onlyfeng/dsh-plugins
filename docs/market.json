@@ -429,7 +429,7 @@
         "en": "Task clock and interruptible wait",
         "zh": "任务时钟与可中断等待"
       },
-      "description": "Expose a rolling UTC deadline and interruptible waits to one selected model.",
+      "description": "A scoped task clock with opt-in local GPT-6.3 Astra Persistent for DSH Responses routes.",
       "author": "onlyfeng",
       "homepage": "https://github.com/onlyfeng/dsh-plugins/tree/main/packages/task-clock#readme",
       "repository": {
@@ -446,9 +446,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.1.0"
+        "latest": "0.2.0"
       },
       "versions": [
+        {
+          "version": "0.2.0",
+          "publishTimestamp": 1797401120,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "dd32e708912a9da2356bc9a5e3357a370ff4f827",
+            "path": "packages/task-clock"
+          },
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          }
+        },
         {
           "version": "0.1.0",
           "publishTimestamp": 1797336645,
