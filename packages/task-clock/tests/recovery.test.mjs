@@ -146,6 +146,24 @@ test('a resumed turn can switch models or providers and resume again with only t
   }
 })
 
+test('pinning the final route does not retroactively disqualify an admitted recovery', async () => {
+  const resume = { kind: 'astra-recovery', turn: 1, sessionId: 's', provider: route.provider, deadline: day + 10 }
+  for (const notice of [resume, { ...resume, model: route.model }]) {
+    for (const final of [{ ...route, model: route.model + '-fast' }, { ...route, provider: 'other' }]) {
+      const pinned = { ...config, provider: final.provider, model: final.model }
+      const retry = (scope, first = route) => interrupted(session([
+        ...log, start(2), step(100), user(notice), header(first), step(200), header(final), end('interrupted', 2),
+      ]), scope)
+      const saved = await retry(pinned)
+      assert.equal(saved?.deadline, day + 200)
+      assert.deepEqual(saved, await retry({ astraClock: 'auto' }))
+      assert.equal(await retry(config), undefined)
+      assert.equal(await retry(pinned, normal), undefined)
+      assert.equal(await retry(pinned, { ...route, reasoningEffort: 'medium' }), undefined)
+    }
+  }
+})
+
 test('a 0.2 recovery uses the interrupted turn header after selecting Fast and switching back to automatic', async () => {
   const fast = { ...route, model: route.model + '-fast' }
   const updated = { ...config, astraClock: 'auto', model: fast.model }

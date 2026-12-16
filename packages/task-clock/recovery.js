@@ -1,8 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import { selected } from './astra-adapter.js'
+import { isAstra, persistent, selected } from './astra-adapter.js'
 import { deadlineAt } from './clock.js'
 
 const recovery = 'astra-recovery'
+
+// A recorded Persistent effort identifies its own route even after the user
+// narrows discovery. An ordinary medium header needs the dedicated legacy route.
+function recordedPersistent(config, route) {
+  if (!route?.provider || !isAstra(route.model)) return false
+  return route.reasoningEffort === persistent ||
+    (route.provider === config.legacyProvider && selected(config, route))
+}
 
 // 0.2 notices lack a model id. Look only inside the interrupted turn they
 // reference, since the picker may have changed several times since then.
@@ -14,7 +22,7 @@ function previousModel(events, start, turn, config, provider) {
       if (closed || event.data.turn !== turn || event.data.reason.kind !== 'interrupted') return
       closed = true
     } else if (event.type === 'turn/start') {
-      if (closed && event.data.turn === turn && header?.provider === provider && selected(config, header)) {
+      if (closed && event.data.turn === turn && header?.provider === provider && recordedPersistent(config, header)) {
         return header.model
       }
       return
@@ -40,18 +48,17 @@ export async function interrupted(session, config) {
   let deadline, at, notice, admitted = false
   function commitStep() {
     if (at === undefined) return
-    const active = selected(config, route)
     // The notice belongs to the step that consumed it. That step can admit
     // the turn even when a later model switch starts a different clock.
     let restored
-    if (notice && active && notice.provider === route.provider &&
+    if (notice && recordedPersistent(config, route) && notice.provider === route.provider &&
         (notice.model === route.model || (notice.model === undefined &&
           previousModel(events, start, notice.turn, config, notice.provider) === route.model))) {
       admitted = true
       restored = notice.deadline
     }
     notice = undefined
-    deadline = active && route.provider === target.provider && route.model === target.model
+    deadline = route?.provider === target.provider && route.model === target.model && selected(config, route)
       ? deadlineAt(deadline ?? restored, at)
       : undefined
   }
