@@ -123,6 +123,29 @@ test('automatic discovery never resumes one Astra variant on another model of th
   assert.equal((await cmd.handler({ agent, rawInput: 'recover', signal: AbortSignal.timeout(1000) })).kind, 'error')
 })
 
+test('a resumed turn can switch models or providers and resume again with only the final clock', async () => {
+  const auto = { astraClock: 'auto' }
+  const resume = { kind: 'astra-recovery', turn: 1, sessionId: 's', provider: route.provider, deadline: day + 10 }
+  for (const notice of [resume, { ...resume, model: route.model }]) {
+    for (const next of [{ ...route, model: route.model + '-fast' }, { ...route, provider: 'second' }]) {
+      const resumeTurn = (...steps) => interrupted(session([
+        ...log, start(2), step(100), user(notice), ...steps, end('interrupted', 2),
+      ]), auto)
+      const change = { type: 'model/selection', data: next }
+      const switched = [header(), change, step(200), header(next)]
+      assert.deepEqual(await resumeTurn(...switched, step(300)), {
+        sessionId: 's', turn: 2, deadline: day + 200, provider: next.provider, model: next.model,
+      })
+      assert.equal((await resumeTurn(...switched, step(half + 200)))?.deadline, day + half + 200)
+      assert.equal((await resumeTurn(...switched, step(400), header()))?.deadline, day + 400)
+      // A later matching request cannot retroactively accept an earlier notice.
+      assert.equal(await resumeTurn(header(next), step(300), header()), undefined)
+      assert.equal(await resumeTurn(header(normal), step(300), header()), undefined)
+      assert.equal(await resumeTurn(step(300), header()), undefined)
+    }
+  }
+})
+
 test('a 0.2 recovery uses the interrupted turn header after selecting Fast and switching back to automatic', async () => {
   const fast = { ...route, model: route.model + '-fast' }
   const updated = { ...config, astraClock: 'auto', model: fast.model }

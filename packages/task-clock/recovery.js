@@ -37,13 +37,23 @@ export async function interrupted(session, config) {
   // Only a header in this turn confirms admission. Tool continuations may
   // reuse it until a selection change or fresh input requires another one.
   let route, changed = false
-  let deadline, at, restored, admitted = false
+  let deadline, at, notice, admitted = false
   function commitStep() {
     if (at === undefined) return
-    deadline = selected(config, route) && route.provider === target.provider && route.model === target.model
+    const active = selected(config, route)
+    // The notice belongs to the step that consumed it. That step can admit
+    // the turn even when a later model switch starts a different clock.
+    let restored
+    if (notice && active && notice.provider === route.provider &&
+        (notice.model === route.model || (notice.model === undefined &&
+          previousModel(events, start, notice.turn, config, notice.provider) === route.model))) {
+      admitted = true
+      restored = notice.deadline
+    }
+    notice = undefined
+    deadline = active && route.provider === target.provider && route.model === target.model
       ? deadlineAt(deadline ?? restored, at)
       : undefined
-    restored = undefined
   }
   for (let i = start + 1; i < end; i++) {
     const event = events[i]
@@ -59,13 +69,9 @@ export async function interrupted(session, config) {
     if (event.type === 'user/message' && at !== undefined) {
       const source = event.data.source
       if (source?.kind === 'user' || source?.kind === recovery) route = undefined
-      if (source?.kind === recovery && source.sessionId === session.id && source.provider === target.provider &&
-          source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline) &&
-          (source.model === target.model || (source.model === undefined &&
-            previousModel(events, start, source.turn, config, target.provider) === target.model))) {
-        restored = source.deadline
-        admitted = true
-      } else if (source?.kind === 'user') admitted = true
+      if (source?.kind === recovery && source.sessionId === session.id &&
+          source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline)) notice = source
+      if (source?.kind === 'user') admitted = true
     }
   }
   commitStep()
