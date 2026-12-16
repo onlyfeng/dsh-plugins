@@ -203,6 +203,7 @@ export function intercept(ctx, config, runtime) {
         originals.set(proxy, base)
         row.adapter = proxy
       }
+      runtime.prune()
     }
     function refresh() {
       try { child.emit('llm/adapters-updated') } catch { runtime.warn() }
@@ -216,7 +217,10 @@ export function intercept(ctx, config, runtime) {
       released = true
       if (notify === refresh) notify = undefined
       if (inspect === checks) inspect = undefined
-      if (runtime.supports === supports) runtime.supports = () => false
+      if (runtime.supports === supports) {
+        runtime.supports = () => false
+        runtime.prune()
+      }
       for (const row of registry.values()) {
         const original = originals.get(row.adapter)
         if (original && Object.getOwnPropertyDescriptor(row, 'adapter')?.writable) row.adapter = original

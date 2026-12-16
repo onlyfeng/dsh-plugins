@@ -77,7 +77,7 @@ export function applyAstra(ctx, config) {
       return decision
     }
     if (!active || find(agent)?.route !== route || find(agent)?.model !== model) clock.finish(agent)
-    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored })
+    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, modelSelection })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
     // recovery. Tool-only steps can keep the current series.
@@ -104,6 +104,15 @@ export function applyAstra(ctx, config) {
     live: true,
     views: new WeakMap(),
     supports: () => false,
+    prune() {
+      for (const step of steps.values()) {
+        if (step.active && (!selected(config, step.modelSelection) || !runtime.supports(step.modelSelection))) {
+          clock.finish(step.agent)
+          step.active = false
+          step.time = undefined
+        }
+      }
+    },
     warn() {
       if (!warned) ctx.logger.warn('The pi-ai adapter is incompatible with local Astra Persistent.')
       warned = true

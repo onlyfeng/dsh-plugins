@@ -256,6 +256,29 @@ test('only active steps admit queued recovery notices after a model reconfigurat
   }
 })
 
+test('pinning a model wakes waits only on routes that lose Persistent', async () => {
+  const { hooks, raw, agent, step, routes } = host({})
+  const fast = { ...active, model: active.model + '-fast' }
+  const profile = routes.get(active.provider)
+  const [entry] = profile.piProvider.getModels()
+  profile.piProvider.getModels = () => [entry, { ...entry, id: fast.model }]
+  const removed = agent('removed'), kept = agent('kept', fast)
+  const before = await step(removed)
+  const after = await step(kept, fast)
+  const [read, sleep] = hooks.tools.getAll(removed)
+  const wait = sleep.execute({ duration_ms: 2000 }, { agent: removed, signal: before.signal })
+  const turn = { agent: kept, signal: after.signal }
+  const old = JSON.parse(await read.execute({}, turn)).deadline
+  Object.assign(raw, Config({ ...config, model: fast.model }))
+  hooks['loader/volatile-update']()
+  await assert.rejects(wait, /inactive/)
+  assert.equal(JSON.parse(await read.execute({}, turn)).deadline, old)
+  const remaining = sleep.execute({ duration_ms: 2000 }, turn)
+  hooks['binding/dispose']()
+  await assert.rejects(remaining, /inactive/)
+  hooks.dispose()
+})
+
 test('changing the live scope drops stale efforts without sending them as ordinary requests', async () => {
   const { adapter, raw, step, agent, hooks } = host({})
   const subject = agent('scope')
