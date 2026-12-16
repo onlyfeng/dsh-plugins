@@ -2,6 +2,7 @@
 // host services with synthetic review receipts and GitLab responses.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { createImportCommand } from './node_modules/@onlyfeng/dsh-ocr-team/host.js'
 import { createProjectCommand } from './node_modules/@onlyfeng/dsh-forge-gitlab-project/host.js'
 
@@ -100,10 +101,47 @@ async function checkPreset(ctx, agent, preset, builtin, signal) {
   }
 }
 
+async function checkPtcClock(ctx, agent, modelSelection, signal) {
+  const { ToolStep } = createRequire(process.argv[1])('@deepseek-ai/dsh-tools/pipeline')
+  const inputs = { agent, session: agent.session, scope: agent, modelSelection, signal }
+  async function run(step, code) {
+    const toolStep = ToolStep.capture(ctx.tools, agent)
+    assert.deepEqual(toolStep.declarations.map(tool => tool.name), ['run_code'])
+    const { sections } = await agent.ctx.systemPrompt.assemble({ ...inputs, toolStep })
+    assert.ok(!sections.some(section => section.name === 'task-clock' && section.text))
+    const sdk = sections.find(section => section.name === 'tools:sdk').text
+    const admitted = await agent.ctx.waterfall('agent/pre-step',
+      { agent, modelSelection, signal, messages: [], turn: 1, step },
+      async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(admitted.kind, 'enter')
+    assert.ok(!admitted.messages.some(message => message.source?.kind === 'task-clock'))
+    const calls = [{ type: 'tool-call', id: randomUUID(), name: 'run_code',
+      arguments: JSON.stringify({ code, description: 'Verify task clock bindings' }) }]
+    const batch = await ctx.tools.execute({ agent, toolStep, signal, calls })
+    const result = batch.results[0].result
+    assert.ok(!result.isError, JSON.stringify(result))
+    return { sdk, output: JSON.stringify(result.content) }
+  }
+  const both = await run(1, 'inspect(await tools.task_clock_now({}), await tools.task_clock_sleep({ duration_ms: 1 }))')
+  assert.match(both.sdk, /task_clock_now/)
+  assert.match(both.sdk, /task_clock_sleep/)
+  assert.match(both.output, /deadline/)
+  assert.match(both.output, /completed/)
+  const lift = agent.ctx.tools.restrict({ allow: ['task_clock_now'] })
+  try {
+    const read = await run(2, 'inspect(await tools.task_clock_now({}), typeof tools.task_clock_sleep)')
+    assert.match(read.sdk, /task_clock_now/)
+    assert.doesNotMatch(read.sdk, /task_clock_sleep/)
+    assert.match(read.output, /deadline/)
+    assert.match(read.output, /undefined/)
+  } finally { lift() }
+}
+
 async function checkClock(ctx, agent, preset, signal, filteredClockPrompt) {
   const modelSelection = { provider: 'fixture', model: 'long-task' }
   assert.equal(ctx.tools.get('task_clock_now', agent), undefined)
   agent.model.select(modelSelection)
+  if (preset === 'ptc') return checkPtcClock(ctx, agent, modelSelection, signal)
   const prompt = async () => {
     const inputs = { agent, session: agent.session, scope: agent, modelSelection, signal }
     const { sections } = await agent.ctx.systemPrompt.assemble(inputs)
@@ -126,7 +164,7 @@ async function checkClock(ctx, agent, preset, signal, filteredClockPrompt) {
   }
 }
 
-async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPrompt }) {
+async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPrompt, ptcClock }) {
   if (enabled.includes('session-header')) {
     const request = { provider: 'fixture', baseURL: 'https://models.example.test/api', sessionId: 'example' }
     const headers = new Headers()
@@ -140,6 +178,7 @@ async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPr
   assert.equal(!!ctx.forge.changeRequestFromUrl(url.replace('forge.example.test', 'gitlab.com')), builtin)
   const presets = ['federated-team', 'federated-worker', 'federated-observer', 'standard']
   if (webOnlyChat) presets.push('chat')
+  if (ptcClock) presets.push('ptc')
   for (const preset of presets) {
     const handle = await ctx.agents.create({
       sessionId: randomUUID(),
@@ -147,9 +186,10 @@ async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPr
       setup: async agentCtx => { await ctx.agentPresets.mount(agentCtx, preset) },
     })
     try {
-      if (enabled.includes('task-clock') && (preset === 'chat' || preset === 'standard')) {
+      if (enabled.includes('task-clock') && ['chat', 'standard', 'ptc'].includes(preset)) {
         await checkClock(ctx, handle.agent, preset, signal, filteredClockPrompt)
       }
+      if (preset === 'ptc') continue
       if (preset === 'chat') {
         const { agent } = handle
         assert.equal(ctx.agentPresets.composedPreset(agent.ctx), 'chat')

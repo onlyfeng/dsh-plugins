@@ -96,8 +96,16 @@ export function apply(ctx, raw) {
   ctx.on('agent/pre-step', async ({ agent, modelSelection, signal }, next) => {
     const decision = await next()
     if (signal.aborted || decision.kind === 'reject') return decision
-    if (!selected(modelSelection) || !tools.some(tool => offered(agent, tool))) {
+    if (!selected(modelSelection)) {
       clock.finish(agent)
+      return decision
+    }
+    if (!tools.some(tool => offered(agent, tool))) {
+      // A PTC root declares only run_code. Keep turn state for calls via its
+      // SDK, which owns binding visibility and permissions. Do not advertise
+      // direct tools or add snapshots on the strength of run_code alone.
+      if (ctx.tools.get('run_code', agent)) clock.prepare(agent, signal)
+      else clock.finish(agent)
       return decision
     }
     const turn = clock.prepare(agent, signal)

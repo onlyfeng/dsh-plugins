@@ -145,6 +145,29 @@ test('generic guidance follows the exact declarations and web-only roots receive
   hooks.dispose()
 })
 
+test('a program entry keeps the clock available to SDK calls without direct guidance or snapshots', async () => {
+  const hooks = host()
+  const agent = agentFor(target)
+  const turn = { agent, modelSelection: target, signal }
+  const [read, sleep] = hooks.tools.getAll(agent)
+  const program = { name: 'run_code' }
+  hooks.tools.get = name => name === program.name ? program : undefined
+  const decision = { kind: 'enter', messages: [] }
+  const step = hooks['agent/pre-step']
+  assert.equal(hooks.prompt({ ...turn, toolStep: { declares: tool => tool === program } }), '')
+  assert.equal(await step(turn, () => decision), decision)
+  const deadline = JSON.parse(await read.execute({}, turn)).deadline
+  assert.ok(deadline)
+  assert.equal(await step(turn, () => decision), decision)
+  assert.equal(JSON.parse(await read.execute({}, turn)).deadline, deadline)
+  const waiting = sleep.execute({ duration_ms: 2000 }, turn)
+  hooks['agent/inbox/inserted']({ agent })
+  assert.equal(JSON.parse(await waiting).status, 'interrupted')
+  await step({ ...turn, modelSelection: normal }, () => decision)
+  await assert.rejects(read.execute({}, turn), /inactive/)
+  hooks.dispose()
+})
+
 test('a normal turn clears state, snapshot never repeats the scoped instructions', async () => {
   const events = host(), agent = agentFor(target)
   const turn = { agent, modelSelection: target, signal }

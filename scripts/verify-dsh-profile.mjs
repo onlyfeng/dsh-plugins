@@ -31,12 +31,16 @@ function verify({ home, profile, link }, builtin) {
   }
   const dependencies = {}
   let filteredClockPrompt = false
+  let ptcClock = false
   for (const key of [...packages, ...enabled]) {
     const name = '@onlyfeng/dsh-' + key
     const from = installedModules ? join(installedModules, name) : join(root, 'packages', key)
     const manifest = JSON.parse(readFileSync(join(from, 'package.json'), 'utf8'))
     assert.equal(manifest.name, name)
-    if (key === 'task-clock') filteredClockPrompt = semver.gte(manifest.version, '0.3.1')
+    if (key === 'task-clock') {
+      filteredClockPrompt = semver.gte(manifest.version, '0.3.1')
+      ptcClock = semver.gte(manifest.version, '0.3.2')
+    }
     assert.ok(semver.satisfies(version, manifest.engines.dsh, { includePrerelease: true }),
       `${name}@${manifest.version} requires DSH ${manifest.engines.dsh}, found ${version}`)
     link(name, from)
@@ -63,7 +67,8 @@ function verify({ home, profile, link }, builtin) {
     ...(enabled.includes('image-generate') ? [{ id: 'tool-image-generate', disabled: false, config: {
       baseURL: 'https://images.example.test', apiKeyEnv: 'IMAGE_FIXTURE_KEY', defaultModel: 'example',
     } }] : []),
-    { insert: [{ id: 'verify-plugins', name: './probe.mjs', config: { builtin, enabled, webOnlyChat, filteredClockPrompt } }] },
+    { insert: [{ id: 'verify-plugins', name: './probe.mjs',
+      config: { builtin, enabled, webOnlyChat, filteredClockPrompt, ptcClock } }] },
   ]
   writeFileSync(join(profile, 'package.json'), JSON.stringify(manifest))
   writeFileSync(join(profile, 'cordis.yml'), '[]\n')
