@@ -265,7 +265,7 @@
       "name": "@onlyfeng/dsh-image-generate",
       "version": "0.1.1",
       "path": "packages/image-generate",
-      "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5"
+      "commit": "05e6648b1ad4e0a023125f5c42df9baac02fb11e"
     }
   ]
 }
