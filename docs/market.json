@@ -458,11 +458,11 @@
       "versions": [
         {
           "version": "0.3.0",
-          "publishTimestamp": 1797417101,
+          "publishTimestamp": 1797417701,
           "source": {
             "type": "git",
             "url": "https://github.com/onlyfeng/dsh-plugins",
-            "commit": "531f01fc4a9d000122022b2ccf87f58040cfefc7",
+            "commit": "a19f783eaec24f58d2fe6acefee6f976f703841f",
             "path": "packages/task-clock"
           },
           "engines": {
