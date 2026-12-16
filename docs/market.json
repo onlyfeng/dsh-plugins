@@ -32,10 +32,23 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.1.4",
-        "next": "0.2.0-rc.4"
+        "latest": "0.1.5",
+        "next": "0.2.0-rc.5"
       },
       "versions": [
+        {
+          "version": "0.2.0-rc.5",
+          "publishTimestamp": 1797427788,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5",
+            "path": "packages/forge-gitlab"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.3 || 0.2.2-rc.5 || >=0.3.0-rc.1 <0.4.0-0"
+          }
+        },
         {
           "version": "0.2.0-rc.4",
           "publishTimestamp": 1797306566,
@@ -73,6 +86,19 @@
           },
           "engines": {
             "dsh": "0.2.2-rc.3 || 0.2.2-rc.5"
+          }
+        },
+        {
+          "version": "0.1.5",
+          "publishTimestamp": 1797427662,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "e022454e863d76b6c4eb111ce55276210ae4a3e0",
+            "path": "packages/forge-gitlab"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.3 || 0.2.2-rc.5 || >=0.3.0-rc.1 <0.4.0-0"
           }
         },
         {
@@ -139,9 +165,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.1.3"
+        "latest": "0.1.4"
       },
       "versions": [
+        {
+          "version": "0.1.4",
+          "publishTimestamp": 1797427788,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5",
+            "path": "packages/forge-gitlab-project"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5 || >=0.3.0-rc.1 <0.4.0-0"
+          }
+        },
         {
           "version": "0.1.3",
           "publishTimestamp": 1797306566,
@@ -205,9 +244,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.1.3"
+        "latest": "0.1.4"
       },
       "versions": [
+        {
+          "version": "0.1.4",
+          "publishTimestamp": 1797427788,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5",
+            "path": "packages/ocr-team"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5 || >=0.3.0-rc.1 <0.4.0-0"
+          }
+        },
         {
           "version": "0.1.3",
           "publishTimestamp": 1797306566,
@@ -271,9 +323,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.1.3"
+        "latest": "0.1.4"
       },
       "versions": [
+        {
+          "version": "0.1.4",
+          "publishTimestamp": 1797427788,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5",
+            "path": "packages/team-coop"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5 || >=0.3.0-rc.1 <0.4.0-0"
+          }
+        },
         {
           "version": "0.1.3",
           "publishTimestamp": 1797306566,
@@ -338,9 +403,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.2.3"
+        "latest": "0.2.4"
       },
       "versions": [
+        {
+          "version": "0.2.4",
+          "publishTimestamp": 1797427788,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5",
+            "path": "packages/web-search-gateway"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5 || >=0.2.0 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
+          }
+        },
         {
           "version": "0.2.3",
           "publishTimestamp": 1797306566,
@@ -405,9 +483,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.1.0"
+        "latest": "0.1.1"
       },
       "versions": [
+        {
+          "version": "0.1.1",
+          "publishTimestamp": 1797427788,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5",
+            "path": "packages/session-header"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.2 <0.4.0-0"
+          }
+        },
         {
           "version": "0.1.0",
           "publishTimestamp": 1797336645,
@@ -453,9 +544,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.3.0"
+        "latest": "0.3.1"
       },
       "versions": [
+        {
+          "version": "0.3.1",
+          "publishTimestamp": 1797427788,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5",
+            "path": "packages/task-clock"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.2 <=0.3.0"
+          }
+        },
         {
           "version": "0.3.0",
           "publishTimestamp": 1797421431,
@@ -520,9 +624,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.1.0"
+        "latest": "0.1.1"
       },
       "versions": [
+        {
+          "version": "0.1.1",
+          "publishTimestamp": 1797427788,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "200edca9b43f0ffd3f22f4f2c1eb69b7a5991fe5",
+            "path": "packages/image-generate"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.2 <0.4.0-0"
+          }
+        },
         {
           "version": "0.1.0",
           "publishTimestamp": 1797336645,
