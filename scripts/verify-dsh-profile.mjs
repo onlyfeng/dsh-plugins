@@ -1,11 +1,12 @@
 // Opt-in integration test. Run with Node and an installed npm DSH CLI.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import semver from 'semver'
+import { optionalPluginsFor, profileSandbox } from './profile-sandbox.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const packages = ['forge-gitlab', 'forge-gitlab-project', 'ocr-team', 'team-coop', 'web-search-gateway']
@@ -19,23 +20,30 @@ const forge = '@deepseek-ai/dsh-experimental-forge-bundle'
 const forgeDir = dirname(require.resolve(forge + '/package.json'))
 const hasBuiltin = readFileSync(join(forgeDir, 'cordis.patch.yml'), 'utf8').includes('@deepseek-ai/dsh-forge-gitlab')
 const installedModules = process.argv[3] && resolve(process.argv[3])
-const optional = ['session-header', 'task-clock', 'image-generate']
-const enabled = version !== '0.3.0-rc.2' ? [] : optional.filter(key =>
+const enabled = optionalPluginsFor(version).filter(key =>
   !installedModules || existsSync(join(installedModules, '@onlyfeng/dsh-' + key, 'package.json')))
+const webOnlyChat = semver.gte(version, '0.3.0-rc.3')
 
-function verify(home, builtin) {
-  const profile = join(home, 'profiles', 'smoke')
+function verify({ home, profile, link }, builtin) {
   const cwd = join(home, 'checkout')
-  for (const dir of [join(profile, 'node_modules', '@onlyfeng'), cwd, join(home, 'reports'), join(home, 'glab')]) {
+  for (const dir of [cwd, join(home, 'reports'), join(home, 'glab')]) {
     mkdirSync(dir, { recursive: true })
   }
   const dependencies = {}
+  let filteredClockPrompt = false
+  let ptcClock = false
   for (const key of [...packages, ...enabled]) {
     const name = '@onlyfeng/dsh-' + key
     const from = installedModules ? join(installedModules, name) : join(root, 'packages', key)
     const manifest = JSON.parse(readFileSync(join(from, 'package.json'), 'utf8'))
     assert.equal(manifest.name, name)
-    symlinkSync(from, join(profile, 'node_modules', name), 'junction')
+    if (key === 'task-clock') {
+      filteredClockPrompt = semver.gte(manifest.version, '0.3.1')
+      ptcClock = semver.gte(manifest.version, '0.3.2')
+    }
+    assert.ok(semver.satisfies(version, manifest.engines.dsh, { includePrerelease: true }),
+      `${name}@${manifest.version} requires DSH ${manifest.engines.dsh}, found ${version}`)
+    link(name, from)
     dependencies[name] = 'link:' + from.replaceAll('\\', '/')
   }
   const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', forge, ...Object.keys(dependencies)]
@@ -59,7 +67,8 @@ function verify(home, builtin) {
     ...(enabled.includes('image-generate') ? [{ id: 'tool-image-generate', disabled: false, config: {
       baseURL: 'https://images.example.test', apiKeyEnv: 'IMAGE_FIXTURE_KEY', defaultModel: 'example',
     } }] : []),
-    { insert: [{ id: 'verify-plugins', name: './probe.mjs', config: { builtin, enabled } }] },
+    { insert: [{ id: 'verify-plugins', name: './probe.mjs',
+      config: { builtin, enabled, webOnlyChat, filteredClockPrompt, ptcClock } }] },
   ]
   writeFileSync(join(profile, 'package.json'), JSON.stringify(manifest))
   writeFileSync(join(profile, 'cordis.yml'), '[]\n')
@@ -84,10 +93,10 @@ function verify(home, builtin) {
 }
 
 for (const builtin of hasBuiltin ? [false, true] : [false]) {
-  const home = mkdtempSync(join(tmpdir(), 'dsh-plugins-'))
+  const sandbox = profileSandbox('smoke')
   try {
-    verify(home, builtin)
+    verify(sandbox, builtin)
   } finally {
-    rmSync(home, { recursive: true, force: true, maxRetries: 3 })
+    sandbox.dispose()
   }
 }

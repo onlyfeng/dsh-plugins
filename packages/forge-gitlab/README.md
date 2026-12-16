@@ -4,7 +4,7 @@
 
 ## 在 Desktop 中使用
 
-DSH `0.3.0-rc.1` 和 `0.3.0-rc.2` 的「变更请求与工作树」默认启用内置 GitLab 提供方。内置提供方启用时，本插件让出注册，`hosts` 和 `discussionWriteHosts` 均不会约束内置提供方。只需要内置功能时可以停用本插件。
+DSH `>=0.3.0-rc.1 <0.4.0-0` 的「变更请求与工作树」默认启用内置 GitLab 提供方。内置提供方启用时，本插件让出注册，`hosts` 和 `discussionWriteHosts` 均不会约束内置提供方。只需要内置功能时可以停用本插件。
 
 需要本插件的主机白名单和讨论权限控制时，在本机 profile 的 `cordis.patch.yml` 中禁用内置 GitLab 行，保留下方的 `forge-gitlab-reader` 配置并重启 DSH。切换后，内置提供方专有的评审列表等功能也会停用。切回时删除这条覆盖并重启。旧版 DSH 没有该内置行，无需添加这段配置。
 
@@ -18,7 +18,7 @@ DSH `0.3.0-rc.1` 和 `0.3.0-rc.2` 的「变更请求与工作树」默认启用�
 3. 将分发包完整解压到一个长期保留的目录。在插件页选择「添加插件」并指定内含 `package.json` 的目录。也可以使用 Desktop 自带的 CLI。
 
 ```powershell
-dsh plugin --profile desktop add 'C:\DSH-Plugins\forge-gitlab-0.2.0-rc.4'
+dsh plugin --profile desktop add 'C:\DSH-Plugins\forge-gitlab-0.2.0-rc.5'
 ```
 
 默认识别 `gitlab.com`。自建 GitLab 在本机 profile 的 `cordis.patch.yml` 中覆盖已有行。`hosts` 是完整允许列表，示例使用保留域名。
@@ -66,7 +66,7 @@ OCR 评审判断适合放在单独的工作流插件中。它按项目、MR 和 
 ```sh
 pnpm install --frozen-lockfile
 pnpm test
-node scripts/package-forge-gitlab.mjs dist/forge-gitlab-0.2.0-rc.4
+node scripts/package-forge-gitlab.mjs dist/forge-gitlab-0.2.0-rc.5
 ```
 
 `tests/` 使用合成数据，可离线运行。`scripts/verify-forge-gitlab.mjs` 使用 Desktop 提供的 Electron Node 运行时，挂载真正的 `ForgeService` 并检查插件卸载。添加 `--live` 并在本机设置 `FORGE_SMOKE_MR_URL` 后，测试会对指定 MR 做只读验证，输出仅包含状态和计数。

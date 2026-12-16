@@ -4,7 +4,7 @@ This Host plugin adds `/ocr-team` to DSH. It imports findings from published Ope
 
 ## Set up
 
-Install this bundle on DSH `0.2.2-rc.5`, `0.3.0-rc.1` or `0.3.0-rc.2`, enable Agent Teams for the receiving root session, and sign in to the configured GitLab instance with `glab`. The machine needs access to the report producer’s trusted output directory. The supported format is the GitLab integration’s schema-version-1 `manifest.json`, `result.json` and `publication-receipt.json` in a directory named for the full run ID.
+Install this bundle on DSH `0.2.2-rc.5` or `>=0.3.0-rc.1 <0.4.0-0`, enable Agent Teams for the receiving root session, and sign in to the configured GitLab instance with `glab`. The machine needs access to the report producer’s trusted output directory. The supported format is the GitLab integration’s schema-version-1 `manifest.json`, `result.json` and `publication-receipt.json` in a directory named for the full run ID.
 
 The bundle starts with `projects: []`. Configure the `ocr-team` row in your local profile or a private bundle layer. This example uses fictional values. Supply existing absolute directories on the host running DSH.
 

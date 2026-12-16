@@ -1,6 +1,6 @@
 {
   "name": "@onlyfeng/dsh-image-generate",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Generate PNG files using a configured image API and save them in the session workspace.",
   "type": "module",
   "license": "MIT",
@@ -37,7 +37,7 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": "0.3.0-rc.2"
+    "dsh": ">=0.3.0-rc.2 <=0.3.0"
   },
   "dsh": {
     "bundle": {
@@ -48,7 +48,7 @@
     "@deepseek-ai/schemastery": "3.19.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.2"
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <=0.3.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-tools": {

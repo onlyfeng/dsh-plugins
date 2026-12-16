@@ -1,6 +1,6 @@
 {
   "name": "@onlyfeng/dsh-team-coop",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Coordinate a general DSH team, select project packs, and hand bounded tasks between existing teams",
   "type": "module",
@@ -37,7 +37,7 @@
     "README.md"
   ],
   "engines": {
-    "dsh": "0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2",
+    "dsh": "0.2.2-rc.5 || >=0.3.0-rc.1 <0.4.0-0",
     "node": ">=24"
   },
   "dependencies": {

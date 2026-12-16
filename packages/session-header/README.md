@@ -2,7 +2,7 @@
 
 仅在网关支持会话路由时启用。插件通过 DSH 的 `llm-pi-ai/request-headers` 事件给推理请求补充 `x-session-id`。网关可据此将同一会话交给同一个后端，实际路由和前缀缓存效果由网关决定。
 
-插件默认关闭。在目标 profile 的 `cordis.patch.yml` 中覆盖同名行，将下方示例替换成你信任的提供方和模型的实际 HTTPS 基地址。
+支持 DSH `>=0.3.0-rc.2 <0.4.0-0`。插件默认关闭。在目标 profile 的 `cordis.patch.yml` 中覆盖同名行，将下方示例替换成你信任的提供方和模型的实际 HTTPS 基地址。
 
 ```yaml
 - id: session-header

@@ -2,6 +2,7 @@
 // host services with synthetic review receipts and GitLab responses.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { createImportCommand } from './node_modules/@onlyfeng/dsh-ocr-team/host.js'
 import { createProjectCommand } from './node_modules/@onlyfeng/dsh-forge-gitlab-project/host.js'
 
@@ -11,10 +12,10 @@ export const inject = [
   'commands', 'web', 'sessions', 'sessionQuery', 'workingDirectory',
 ]
 
-export function apply(ctx, { builtin, enabled = [] }) {
+export function apply(ctx, config) {
   const exit = ctx.get('appExit')
   ctx.effect(() => ctx.get('appReady').onReady(() => {
-    verify(ctx, builtin, enabled).then(() => {
+    verify(ctx, config).then(() => {
       console.log('DSH plugins verified')
       exit(0)
     }, error => {
@@ -100,7 +101,70 @@ async function checkPreset(ctx, agent, preset, builtin, signal) {
   }
 }
 
-async function verify(ctx, builtin, enabled) {
+async function checkPtcClock(ctx, agent, modelSelection, signal) {
+  const { ToolStep } = createRequire(process.argv[1])('@deepseek-ai/dsh-tools/pipeline')
+  const inputs = { agent, session: agent.session, scope: agent, modelSelection, signal }
+  async function run(step, code) {
+    const toolStep = ToolStep.capture(ctx.tools, agent)
+    assert.deepEqual(toolStep.declarations.map(tool => tool.name), ['run_code'])
+    const { sections } = await agent.ctx.systemPrompt.assemble({ ...inputs, toolStep })
+    assert.ok(!sections.some(section => section.name === 'task-clock' && section.text))
+    const sdk = sections.find(section => section.name === 'tools:sdk').text
+    const admitted = await agent.ctx.waterfall('agent/pre-step',
+      { agent, modelSelection, signal, messages: [], turn: 1, step },
+      async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(admitted.kind, 'enter')
+    assert.ok(!admitted.messages.some(message => message.source?.kind === 'task-clock'))
+    const calls = [{ type: 'tool-call', id: randomUUID(), name: 'run_code',
+      arguments: JSON.stringify({ code, description: 'Verify task clock bindings' }) }]
+    const batch = await ctx.tools.execute({ agent, toolStep, signal, calls })
+    const result = batch.results[0].result
+    assert.ok(!result.isError, JSON.stringify(result))
+    return { sdk, output: JSON.stringify(result.content) }
+  }
+  const both = await run(1, 'inspect(await tools.task_clock_now({}), await tools.task_clock_sleep({ duration_ms: 1 }))')
+  assert.match(both.sdk, /task_clock_now/)
+  assert.match(both.sdk, /task_clock_sleep/)
+  assert.match(both.output, /deadline/)
+  assert.match(both.output, /completed/)
+  const lift = agent.ctx.tools.restrict({ allow: ['task_clock_now'] })
+  try {
+    const read = await run(2, 'inspect(await tools.task_clock_now({}), typeof tools.task_clock_sleep)')
+    assert.match(read.sdk, /task_clock_now/)
+    assert.doesNotMatch(read.sdk, /task_clock_sleep/)
+    assert.match(read.output, /deadline/)
+    assert.match(read.output, /undefined/)
+  } finally { lift() }
+}
+
+async function checkClock(ctx, agent, preset, signal, filteredClockPrompt) {
+  const modelSelection = { provider: 'fixture', model: 'long-task' }
+  assert.equal(ctx.tools.get('task_clock_now', agent), undefined)
+  agent.model.select(modelSelection)
+  if (preset === 'ptc') return checkPtcClock(ctx, agent, modelSelection, signal)
+  const prompt = async () => {
+    const inputs = { agent, session: agent.session, scope: agent, modelSelection, signal }
+    const { sections } = await agent.ctx.systemPrompt.assemble(inputs)
+    return sections.find(section => section.name === 'task-clock')?.text ?? ''
+  }
+  const standard = preset === 'standard'
+  const instructions = filteredClockPrompt ? await prompt() : ''
+  for (const name of ['task_clock_now', 'task_clock_sleep']) {
+    assert.equal(!!ctx.tools.get(name, agent), standard, name + ' in ' + preset)
+    if (filteredClockPrompt) assert.equal(instructions.includes(name), standard, name + ' prompt in ' + preset)
+  }
+  // Older installations expose these tools but their prompts predate scoped guidance.
+  if (standard && filteredClockPrompt) {
+    const lift = agent.ctx.tools.restrict({ allow: ['task_clock_now'] })
+    try {
+      const text = await prompt()
+      assert.match(text, /task_clock_now/)
+      assert.doesNotMatch(text, /task_clock_sleep/)
+    } finally { lift() }
+  }
+}
+
+async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPrompt, ptcClock }) {
   if (enabled.includes('session-header')) {
     const request = { provider: 'fixture', baseURL: 'https://models.example.test/api', sessionId: 'example' }
     const headers = new Headers()
@@ -112,22 +176,34 @@ async function verify(ctx, builtin, enabled) {
   assert.ok(providers.includes('gateway-messages') && providers.includes('gateway-responses'))
   assert.equal(!!ctx.forge.changeRequestFromUrl(url), !builtin)
   assert.equal(!!ctx.forge.changeRequestFromUrl(url.replace('forge.example.test', 'gitlab.com')), builtin)
-  for (const preset of ['federated-team', 'federated-worker', 'federated-observer', 'standard']) {
+  const presets = ['federated-team', 'federated-worker', 'federated-observer', 'standard']
+  if (webOnlyChat) presets.push('chat')
+  if (ptcClock) presets.push('ptc')
+  for (const preset of presets) {
     const handle = await ctx.agents.create({
       sessionId: randomUUID(),
       meta: { cwd: process.cwd(), agentPreset: preset },
       setup: async agentCtx => { await ctx.agentPresets.mount(agentCtx, preset) },
     })
     try {
+      if (enabled.includes('task-clock') && ['chat', 'standard', 'ptc'].includes(preset)) {
+        await checkClock(ctx, handle.agent, preset, signal, filteredClockPrompt)
+      }
+      if (preset === 'ptc') continue
+      if (preset === 'chat') {
+        const { agent } = handle
+        assert.equal(ctx.agentPresets.composedPreset(agent.ctx), 'chat')
+        const names = ctx.tools.getAll(agent).map(tool => tool.name)
+        assert.ok(names.includes('web_fetch'))
+        assert.ok(names.every(name => ['web_search', 'web_fetch'].includes(name)), names.join(', '))
+        for (const name of ['image_generate', 'team_cooperate', 'team_allocate', 'team_staffing']) {
+          assert.equal(ctx.tools.get(name, agent), undefined, name + ' in chat')
+        }
+        continue
+      }
       await checkPreset(ctx, handle.agent, preset, builtin, signal)
       if (preset === 'standard') {
         if (enabled.includes('image-generate')) assert.ok(ctx.tools.get('image_generate', handle.agent))
-        if (enabled.includes('task-clock')) {
-          assert.equal(ctx.tools.get('task_clock_now', handle.agent), undefined)
-          const selected = { model: { current: () => ({ provider: 'fixture', model: 'long-task' }) } }
-          assert.ok(ctx.tools.get('task_clock_now', selected))
-          assert.ok(ctx.tools.get('task_clock_sleep', selected))
-        }
       }
     } finally {
       await handle.dispose()
