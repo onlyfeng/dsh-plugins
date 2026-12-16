@@ -14,7 +14,10 @@ function host(config = Config(target)) {
     effect(setup) { events.dispose = setup() },
     provide(key) { events.service = key },
     fiber: { restart() { events.restarted = true } },
-    tools: { include(obj) { events.tools = obj } },
+    tools: {
+      include(obj) { events.tools = obj },
+      get(name, agent) { return events.tools.get(name, agent) },
+    },
     systemPrompt: { section(obj) { events.prompt = obj.text } },
     on(event, callback) { events[event] = callback },
   }
@@ -55,6 +58,7 @@ test('a live generic model or provider change interrupts waits and clears the fo
   const agent = agentFor(target)
   const [read, sleep] = hooks.tools.getAll(agent)
   let modelSelection = target
+  agent.model.current = () => modelSelection
   for (const next of [normal, { ...normal, provider: 'other' }]) {
     const turn = { agent, modelSelection, signal }
     hooks.prompt(turn)
@@ -121,6 +125,24 @@ test('scopes both tool discovery and lookup to the same provider and model', () 
   }
   assert.equal(createTools(createClock(), 'other_clock')[1].name, 'other_clock_sleep')
   assert.throws(() => createTools(createClock(), 'bad prefix'))
+})
+
+test('generic guidance follows the exact declarations and web-only roots receive no clock snapshot', async () => {
+  const hooks = host()
+  const agent = agentFor(target)
+  const turn = { agent, modelSelection: target, signal }
+  const [read, sleep] = hooks.tools.getAll(agent)
+  for (const tool of [read, sleep]) {
+    const prompt = hooks.prompt({ ...turn, toolStep: { declares: entry => entry === tool } })
+    assert.equal(prompt.includes(read.name), tool === read)
+    assert.equal(prompt.includes(sleep.name), tool === sleep)
+  }
+  const decision = { kind: 'continue', messages: [] }
+  hooks.tools.get = () => undefined
+  assert.equal(hooks.prompt(turn), '')
+  assert.equal(await hooks['agent/pre-step'](turn, () => decision), decision)
+  await assert.rejects(read.execute({}, turn), /inactive/)
+  hooks.dispose()
 })
 
 test('a normal turn clears state, snapshot never repeats the scoped instructions', async () => {

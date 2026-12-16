@@ -3,20 +3,25 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import semver from 'semver'
+import { profileSandbox } from './profile-sandbox.mjs'
 
 const install = process.argv[2] ?? process.env.DSH_INSTALL_DIR
 if (!install) throw new Error('Pass the installed @deepseek-ai/dsh directory.')
 const cli = resolve(install, 'lib/bin.js')
-const version = JSON.parse(readFileSync(resolve(install, 'package.json'), 'utf8')).version
-assert.equal(version, '0.3.0-rc.2')
+const { name, version } = JSON.parse(readFileSync(resolve(install, 'package.json'), 'utf8'))
+assert.equal(name, '@deepseek-ai/dsh')
 const source = process.argv[3] ? resolve(process.argv[3]) : fileURLToPath(new URL('../packages/task-clock', import.meta.url))
-const root = mkdtempSync(join(tmpdir(), 'dsh-astra-'))
-const profile = join(root, 'profiles', 'probe')
+const clock = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'))
+assert.equal(clock.name, '@onlyfeng/dsh-task-clock')
+assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
+  `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
+const sandbox = profileSandbox('probe')
+const { home: root, profile } = sandbox
 const cwd = join(root, 'checkout')
 const model = 'gpt-6.3-astra'
 const levels = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -95,8 +100,7 @@ try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   mkdirSync(cwd)
-  mkdirSync(join(profile, 'node_modules', '@onlyfeng'), { recursive: true })
-  symlinkSync(source, join(profile, 'node_modules', '@onlyfeng/dsh-task-clock'), 'junction')
+  sandbox.link(clock.name, source)
   const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@onlyfeng/dsh-task-clock']
   writeFileSync(join(profile, 'package.json'), JSON.stringify({
     name: 'dsh-profile-probe', private: true, dependencies: { '@onlyfeng/dsh-task-clock': 'link:' + source.replaceAll('\\', '/') },
@@ -154,5 +158,5 @@ try {
 } finally {
   server.closeAllConnections()
   server.close()
-  rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+  sandbox.dispose()
 }

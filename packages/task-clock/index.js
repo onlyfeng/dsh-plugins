@@ -70,29 +70,33 @@ export function apply(ctx, raw) {
   const selected = value => binding(config) === 'generic' && !!value?.provider && !!value.model &&
     value.provider === config.provider && value.model === config.model
   const tools = createTools(clock, toolPrefix)
-  const instructions = guidance(toolPrefix)
   // An unscoped query enumerates definitions. Scoped lookup and listing must agree.
   const visible = scope => scope === undefined || selected(scope?.model?.current?.())
   ctx.tools.include({
     getAll: scope => visible(scope) ? tools : [],
     get: (id, scope) => visible(scope) ? tools.find(tool => tool.name === id) : undefined,
   })
+  // A preset can hide tools even when the provider and model match. DSH
+  // captures the exact declarations for prompt assembly before pre-step.
+  const offered = (agent, tool) => ctx.tools.get(tool.name, agent) === tool
 
   ctx.systemPrompt.section({
     name,
     order: 900,
     interpolate: false,
-    text({ agent, modelSelection, signal }) {
+    text({ agent, modelSelection, signal, toolStep }) {
       if (!agent || !signal || signal.aborted || !selected(modelSelection)) return ''
+      const [read, sleep] = tools.map(tool => (toolStep ? toolStep.declares(tool) : offered(agent, tool)) && tool)
+      if (!read && !sleep) return ''
       const turn = clock.prepare(agent, signal)
-      return instructions + '\nThe task deadline is ' + turn.deadline + '.'
+      return guidance(read, sleep) + '\nThe task deadline is ' + turn.deadline + '.'
     },
   })
 
   ctx.on('agent/pre-step', async ({ agent, modelSelection, signal }, next) => {
     const decision = await next()
     if (signal.aborted || decision.kind === 'reject') return decision
-    if (!selected(modelSelection)) {
+    if (!selected(modelSelection) || !tools.some(tool => offered(agent, tool))) {
       clock.finish(agent)
       return decision
     }

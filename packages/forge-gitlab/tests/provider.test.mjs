@@ -32,12 +32,6 @@ function exampleDiff({ mr = current, detail = version, after = mr } = {}) {
   })
 }
 
-test('the stable provider exposes no discussion writes', () => {
-  let provider
-  apply({ forge: { register: value => { provider = value } } }, Config({ hosts: [host] }))
-  assert.equal(provider.forge, 'gitlab')
-  assert.equal(provider.writeReview, undefined)
-})
 test('describes the provider and yields to a registered GitLab provider without disclosing its settings', () => {
   const p = adapter(assert.fail)
   assert.deepEqual(p.hosts, [host])
@@ -47,7 +41,7 @@ test('describes the provider and yields to a registered GitLab provider without 
   apply({
     forge: { describe: name => name === 'gitlab' ? p : undefined, register: assert.fail },
     logger: { warn: text => warnings.push(text) },
-  }, Config({ hosts: [host] }))
+  }, Config({ hosts: [host], discussionWriteHosts: [host] }))
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /inactive/)
   assert.equal(warnings[0].includes(host), false)

@@ -13,13 +13,14 @@ export function deadlineAt(previous, at) {
   return previous
 }
 
-export function guidance(prefix) {
+export function guidance(read, sleep) {
   return [
     'Work within the current task and respect explicit limits and stop requests.',
     'The local 24-hour deadline refreshes on the next step after 12 hours.',
-    'Use ' + prefix + '_now for UTC time and ' + prefix + '_sleep only when waiting for external work.',
+    read && 'Use ' + read.name + ' for UTC time.',
+    sleep && 'Use ' + sleep.name + ' only when waiting for external work.',
     'Check new input when interrupted. Finish as soon as the task is complete.',
-  ].join('\n')
+  ].filter(Boolean).join('\n')
 }
 
 export function createClock(now = Date.now) {

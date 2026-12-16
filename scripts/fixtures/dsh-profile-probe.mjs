@@ -11,10 +11,10 @@ export const inject = [
   'commands', 'web', 'sessions', 'sessionQuery', 'workingDirectory',
 ]
 
-export function apply(ctx, { builtin, enabled = [] }) {
+export function apply(ctx, { builtin, enabled = [], webOnlyChat }) {
   const exit = ctx.get('appExit')
   ctx.effect(() => ctx.get('appReady').onReady(() => {
-    verify(ctx, builtin, enabled).then(() => {
+    verify(ctx, builtin, enabled, webOnlyChat).then(() => {
       console.log('DSH plugins verified')
       exit(0)
     }, error => {
@@ -100,7 +100,31 @@ async function checkPreset(ctx, agent, preset, builtin, signal) {
   }
 }
 
-async function verify(ctx, builtin, enabled) {
+async function checkClock(ctx, agent, preset, signal) {
+  const modelSelection = { provider: 'fixture', model: 'long-task' }
+  assert.equal(ctx.tools.get('task_clock_now', agent), undefined)
+  agent.model.select(modelSelection)
+  const prompt = async () => {
+    const inputs = { agent, session: agent.session, scope: agent, modelSelection, signal }
+    const { sections } = await agent.ctx.systemPrompt.assemble(inputs)
+    return sections.find(section => section.name === 'task-clock')?.text ?? ''
+  }
+  const standard = preset === 'standard'
+  for (const name of ['task_clock_now', 'task_clock_sleep']) {
+    assert.equal(!!ctx.tools.get(name, agent), standard, name + ' in ' + preset)
+    assert.equal((await prompt()).includes(name), standard, name + ' prompt in ' + preset)
+  }
+  if (standard) {
+    const lift = agent.ctx.tools.restrict({ allow: ['task_clock_now'] })
+    try {
+      const text = await prompt()
+      assert.match(text, /task_clock_now/)
+      assert.doesNotMatch(text, /task_clock_sleep/)
+    } finally { lift() }
+  }
+}
+
+async function verify(ctx, builtin, enabled, webOnlyChat) {
   if (enabled.includes('session-header')) {
     const request = { provider: 'fixture', baseURL: 'https://models.example.test/api', sessionId: 'example' }
     const headers = new Headers()
@@ -112,22 +136,32 @@ async function verify(ctx, builtin, enabled) {
   assert.ok(providers.includes('gateway-messages') && providers.includes('gateway-responses'))
   assert.equal(!!ctx.forge.changeRequestFromUrl(url), !builtin)
   assert.equal(!!ctx.forge.changeRequestFromUrl(url.replace('forge.example.test', 'gitlab.com')), builtin)
-  for (const preset of ['federated-team', 'federated-worker', 'federated-observer', 'standard']) {
+  const presets = ['federated-team', 'federated-worker', 'federated-observer', 'standard']
+  if (webOnlyChat) presets.push('chat')
+  for (const preset of presets) {
     const handle = await ctx.agents.create({
       sessionId: randomUUID(),
       meta: { cwd: process.cwd(), agentPreset: preset },
       setup: async agentCtx => { await ctx.agentPresets.mount(agentCtx, preset) },
     })
     try {
+      if (enabled.includes('task-clock') && (preset === 'chat' || preset === 'standard')) {
+        await checkClock(ctx, handle.agent, preset, signal)
+      }
+      if (preset === 'chat') {
+        const { agent } = handle
+        assert.equal(ctx.agentPresets.composedPreset(agent.ctx), 'chat')
+        const names = ctx.tools.getAll(agent).map(tool => tool.name)
+        assert.ok(names.includes('web_fetch'))
+        assert.ok(names.every(name => ['web_search', 'web_fetch'].includes(name)), names.join(', '))
+        for (const name of ['image_generate', 'team_cooperate', 'team_allocate', 'team_staffing']) {
+          assert.equal(ctx.tools.get(name, agent), undefined, name + ' in chat')
+        }
+        continue
+      }
       await checkPreset(ctx, handle.agent, preset, builtin, signal)
       if (preset === 'standard') {
         if (enabled.includes('image-generate')) assert.ok(ctx.tools.get('image_generate', handle.agent))
-        if (enabled.includes('task-clock')) {
-          assert.equal(ctx.tools.get('task_clock_now', handle.agent), undefined)
-          const selected = { model: { current: () => ({ provider: 'fixture', model: 'long-task' }) } }
-          assert.ok(ctx.tools.get('task_clock_now', selected))
-          assert.ok(ctx.tools.get('task_clock_sleep', selected))
-        }
       }
     } finally {
       await handle.dispose()

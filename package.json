@@ -4,12 +4,13 @@
   "type": "module",
   "description": "Workspace root for dsh-plugins — not published",
   "scripts": {
-    "test": "node --test packages/*/tests/*.test.mjs",
+    "test": "node --test packages/*/tests/*.test.mjs scripts/tests/dsh-compatibility.test.mjs",
     "package:forge-gitlab": "node scripts/package-forge-gitlab.mjs",
     "market:build": "node scripts/build-market.mjs",
     "market:check": "node scripts/build-market.mjs --check"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-plugin-market-index": "0.3.0-rc.1"
+    "@deepseek-ai/dsh-plugin-market-index": "0.3.0-rc.1",
+    "semver": "7.8.6"
   }
 }

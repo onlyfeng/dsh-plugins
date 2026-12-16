@@ -1,4 +1,4 @@
-// DSH 0.3.0-rc.2 validates the picker against adapter metadata before dispatch.
+// DSH 0.3 validates the picker against adapter metadata before dispatch.
 // Keep pi-ai's profile, credential resolution, headers and replay owner intact.
 export const persistent = 'persistent'
 export const isAstra = id => /^(?:openai\/)?gpt-6\.3-astra(?:-fast)?$/.test(id)

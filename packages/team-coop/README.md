@@ -1,6 +1,6 @@
 # Team cooperation
 
-Supported DSH versions are `0.2.2-rc.5`, `0.3.0-rc.1` and `0.3.0-rc.2`. On 0.3 the active preset determines which tools each agent can see. Only the federation Lead can use `team_staffing` and `team_allocate`. Delegation from a model step also requires the exact tool that the step declared.
+Supported DSH versions are `0.2.2-rc.5` and `>=0.3.0-rc.1 <0.4.0-0`. On 0.3 the active preset determines which tools each agent can see. Only the federation Lead can use `team_staffing` and `team_allocate`. Delegation from a model step also requires the exact tool that the step declared.
 
 Open a new DSH root session with **通用协作团队** (`federated-team`) and enable Agent Teams. The Lead owns capacity, the task board, external agreements and final acceptance. Workers implement a bounded slice. Validators run specified checks. Independent reviewers examine a pinned candidate. An observer can inspect a named member's evidence at a checkpoint. A one-shot external agent receives a self-contained assignment and returns evidence to its Lead.
 
