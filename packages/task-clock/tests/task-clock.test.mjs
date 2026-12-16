@@ -49,6 +49,27 @@ test('a live generic route change moves both tool visibility and prompts', () =>
   hooks.dispose()
 })
 
+test('a live generic model or provider change interrupts waits and clears the former deadline', async () => {
+  const config = Config(target)
+  const hooks = host(config)
+  const agent = agentFor(target)
+  const [read, sleep] = hooks.tools.getAll(agent)
+  let modelSelection = target
+  for (const next of [normal, { ...normal, provider: 'other' }]) {
+    const turn = { agent, modelSelection, signal }
+    hooks.prompt(turn)
+    const wait = sleep.execute({ duration_ms: 2000 }, turn)
+    hooks['loader/volatile-update']()
+    assert.ok(JSON.parse(await read.execute({}, turn)).deadline)
+    Object.assign(config, Config(next))
+    hooks['loader/volatile-update']()
+    assert.equal(JSON.parse(await wait).status, 'interrupted')
+    await assert.rejects(read.execute({}, turn), /inactive/)
+    modelSelection = next
+  }
+  hooks.dispose()
+})
+
 test('per-agent and per-turn deadlines refresh once at the boundary', () => {
   let now = 0
   const clock = createClock(() => now)

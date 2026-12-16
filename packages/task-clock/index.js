@@ -40,11 +40,18 @@ function binding(config) {
 export function apply(ctx, raw) {
   const config = settings(raw)
   const mode = binding(config)
+  const clock = mode === 'generic' ? createClock() : undefined
+  let { provider, model } = config
   // An incomplete generic route stays inactive. Cordis must replace tools
   // and hooks only when changing implementations or retrying a failed setup.
   let retry = false
   ctx.on('loader/volatile-update', () => {
     if (retry || mode !== binding(config)) return ctx.fiber.restart()
+    if (clock && (provider !== config.provider || model !== config.model)) {
+      clock.dispose()
+      provider = config.provider
+      model = config.model
+    }
   })
   // A 0.2 profile may still require this service even with Astra switched off.
   ctx.provide('astraClockReady', Object.freeze({}))
@@ -62,7 +69,6 @@ export function apply(ctx, raw) {
   const { toolPrefix = 'task_clock' } = config
   const selected = value => binding(config) === 'generic' && !!value?.provider && !!value.model &&
     value.provider === config.provider && value.model === config.model
-  const clock = createClock()
   const tools = createTools(clock, toolPrefix)
   const instructions = guidance(toolPrefix)
   // An unscoped query enumerates definitions. Scoped lookup and listing must agree.
