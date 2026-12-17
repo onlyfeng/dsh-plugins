@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { admitRecovery, interrupted, recoveryCommand } from '../recovery.js'
+import { admitRecovery, interrupted, markLimit, recoveryCommand } from '../recovery.js'
 import { maxSleepMs as half } from '../clock.js'
 
 const day = 2 * half
@@ -91,6 +91,42 @@ test('status is read-only and recovery queues a single explicit continuation wit
   assert.equal(sent[0].source.kind, 'astra-recovery-pending')
   assert.equal(sent[0].content[0].type, 'text')
   assert.equal(pending.get(agent).id, sent[0].id)
+})
+
+test('manual recovery keeps a fixed limit across interruptions and rejects expired work', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20 })
+  const pending = new WeakMap(), sent = []
+  const first = [start(), step(10), user({ kind: 'user', astraMaxDurationMs: 1000 }), header(),
+    step(20), user(), header(), end()]
+  const agent = {
+    session: session(first), status: 'idle', inbox: { nextStep: [], nextTurn: [] },
+    model: { current: () => route }, followup: msg => sent.push(msg),
+  }
+  const agents = { turnBoundaryOf: () => ({ lastTurn: 1, openTurnStartSeq: null }) }
+  const cmd = recoveryCommand(config, () => true, () => undefined, pending, () => true, agents)
+  const invoke = rawInput => cmd.handler({ agent, rawInput, signal: AbortSignal.timeout(1000) })
+  assert.match((await invoke('')).text, /固定上限/)
+  assert.equal((await invoke('recover')).kind, 'success')
+  const { decision } = admitRecovery({ kind: 'enter', messages: sent }, pending.get(agent), false)
+  pending.delete(agent)
+  const resumed = session([...first, start(2), step(500), user(decision.messages[0].source), header(),
+    { type: 'compaction/end' }, step(800), end('interrupted', 2)])
+  const saved = await interrupted(resumed, { ...config, astraMaxDurationMs: day })
+  assert.equal(saved.expiresAt, 1010)
+  assert.equal(saved.deadline, 1010)
+  t.mock.timers.tick(990)
+  assert.doesNotMatch((await invoke('')).text, /\/astra recover/)
+  assert.equal((await invoke('recover')).kind, 'error')
+  assert.equal(sent.length, 1)
+})
+
+test('a switch to Persistent in a tool loop starts the fixed limit at that step', async () => {
+  const [notice] = markLimit([], 500)
+  const events = [start(), step(10), user(), header(normal), step(100), user(notice.source), header(),
+    step(150), header(normal), step(200), header(), end()]
+  const saved = await interrupted(session(events), config)
+  assert.equal(saved.expiresAt, 600)
+  assert.equal(saved.deadline, 600)
 })
 
 test('a delayed recovery cannot replay a turn after another recovery has finished', async () => {

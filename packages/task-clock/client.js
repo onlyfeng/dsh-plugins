@@ -10,6 +10,8 @@ window.__ModuleLoader__.load({
       provider: '提供方', model: '模型', auto: '自动 · 所有兼容的提供方和模型',
       fixed: '只为所选模型添加 Persistent 档。其他模型的普通档位不受影响。',
       hint: '在会话中选择下列模型和 Persistent 档即可使用。不会更改默认模型。',
+      limit: '每轮任务时限', rolling: '自动续期（默认）', minutes: ' 分钟', hours: ' 小时',
+      durationHint: '仅对新任务生效。固定时限从首次进入 Persistent 开始，等待和恢复均计时。到期停止后续调度，已运行的操作可能稍后返回。',
       save: '保存选择', saving: '正在保存…', saved: '已保存', reset: '撤销更改',
       unavailable: '请先启用任务时钟插件。', readOnly: '当前配置只读。',
       missing: '选择的模型当前不可用。请检查凭据，或改选其他模型。',
@@ -28,6 +30,8 @@ window.__ModuleLoader__.load({
       provider: 'Provider', model: 'Model', auto: 'Automatic · All compatible providers and models',
       fixed: 'Offer Persistent only for the selected model. Fixed efforts remain available.',
       hint: 'Choose a listed model and Persistent in your conversation. Your default model stays unchanged.',
+      limit: 'Time limit per task', rolling: 'Auto-renew (default)', minutes: ' min', hours: ' h',
+      durationHint: 'Applies to new tasks. A fixed limit starts on first entering Persistent and includes waits and recovery. Scheduling stops at the limit. Work in progress may finish later.',
       save: 'Save selection', saving: 'Saving…', saved: 'Saved', reset: 'Discard changes',
       unavailable: 'Enable the task clock plugin first.', readOnly: 'These settings are read-only.',
       missing: 'The selected model is unavailable. Check the credential or choose another model.',
@@ -69,10 +73,17 @@ window.__ModuleLoader__.load({
 
     function operations(target, value) {
       const set = (key, v) => ({ op: 'set', path: [key], value: v })
-      if (!target.provider) return [set('astraClock', 'auto')]
-      const ops = [set('astraClock', 'local'), set('provider', target.provider), set('model', target.model),
-        set('useModelDefault', true)]
-      if (value.legacyProvider && !value.legacyModel && value.model) ops.push(set('legacyModel', value.model))
+      const ops = []
+      if (!target.provider) {
+        if (current(value) !== 'auto') ops.push(set('astraClock', 'auto'))
+      } else if (current(value) !== 'local' || target.provider !== value.provider || target.model !== value.model) {
+        ops.push(set('astraClock', 'local'), set('provider', target.provider), set('model', target.model),
+          set('useModelDefault', true))
+        if (value.legacyProvider && !value.legacyModel && value.model) ops.push(set('legacyModel', value.model))
+      }
+      if (target.duration !== undefined && target.duration !== (value.astraMaxDurationMs ?? 0)) {
+        ops.push(target.duration ? set('astraMaxDurationMs', target.duration) : { op: 'unset', path: ['astraMaxDurationMs'] })
+      }
       return ops
     }
 
@@ -97,12 +108,14 @@ window.__ModuleLoader__.load({
         snapshot: () => form.getSnapshot(),
         subscribe: listener => form.subscribe(listener),
         async save(target, state) {
+          const ops = operations(target, state.value)
+          if (!ops.length) return true
           // The clock revision does not cover provider edits in another window.
-          if (target.provider) {
+          if (target.provider && ops.some(op => op.path[0] === 'provider')) {
             const { rows } = await list(state.value)
             if (!rows.some(row => selectable(row) && row.provider === target.provider && row.model === target.model)) return false
           }
-          return form.mutate(operations(target, state.value), state.revision)
+          return form.mutate(ops, state.revision)
         },
       }
     }
@@ -165,6 +178,12 @@ window.__ModuleLoader__.load({
       const selected = draft ?? (mode === 'auto' ? { provider: '', model: '' } : value)
       const provider = selected.provider ?? ''
       const model = selected.model ?? ''
+      const duration = draft?.duration ?? value.astraMaxDurationMs ?? 0
+      const durations = new Map([[0, t('rolling')], [900000, '15' + t('minutes')], [1800000, '30' + t('minutes')]])
+      for (const hours of [1, 2, 4, 8, 12, 24, 48]) durations.set(hours * 3600000, hours + t('hours'))
+      if (value.astraMaxDurationMs && !durations.has(value.astraMaxDurationMs)) {
+        durations.set(value.astraMaxDurationMs, value.astraMaxDurationMs + ' ms')
+      }
       const stale = draft && draft.revision !== state.revision
       const valid = !provider || (!info?.error && choices.some(r => r.provider === provider && r.model === model))
       const disabled = !state.writable || saving || !info
@@ -173,8 +192,8 @@ window.__ModuleLoader__.load({
       if (!providers.has(provider)) providers.set(provider, provider)
       const models = new Map(choices.filter(r => r.provider === provider).map(r => [r.model, r.model]))
       if (provider && !models.has(model)) models.set(model, model)
-      function edit(provider, model) {
-        setDraft({ provider, model, revision: draft?.revision ?? state.revision })
+      function edit(provider, model, nextDuration = duration) {
+        setDraft({ provider, model, duration: nextDuration, revision: draft?.revision ?? state.revision })
         notify('')
       }
       function save() {
@@ -194,6 +213,8 @@ window.__ModuleLoader__.load({
           h('span', { style: { fontSize: 13 } }, row.provider + ' / ' + row.model),
           h('span', { style: { ...muted, fontWeight: 500, ...(row.status === 'active' ? { color: 'var(--dsw-alias-label-positive, #16835c)' } : {}) } }, t(row.status)))),
         h('div', { style: muted }, t('scope')),
+        field(t('limit'), duration, [...durations], key => edit(provider, model, Number(key)), disabled || !valid),
+        h('div', { style: muted }, t('durationHint')),
         h('div', { style: split },
           h('span', { style: muted, role: 'status' }, notice && t(notice)),
           draft && h('div', { style: line },

@@ -62,7 +62,7 @@ function host(input = config) {
     connection: { fetch: { register(route) { hooks.route = route; return () => { delete hooks.route } } } },
     logger: { warn: message => assert.fail(message) },
     effect(setup) { hooks.dispose = setup() },
-    tools: { include(obj) { hooks.tools = obj } },
+    tools: { include(obj) { hooks.tools = obj }, guard(fn) { hooks.guard = fn } },
     commands: { register(obj) { hooks.command = obj } },
     inject(deps, fn) { fn(deps.includes('llm') ? child : ctx) },
     on(key, fn) { hooks[key] = fn },
@@ -381,10 +381,14 @@ test('simultaneous turns, children, side conversations and auxiliary requests do
   assert.equal(left.system, 'original')
   assert.equal(left.reasoningEffort, 'persistent')
   assert.notEqual(tail(one), tail(two))
-  assert.match(tail(one), /clock_curr_time/)
+  assert.match(one.request.system, /clock_curr_time/)
+  assert.match(one.request.system, /clock_sleep/)
+  assert.doesNotMatch(tail(one), /clock_curr_time|clock_sleep/)
+  assert.equal(one.request.system, two.request.system)
   assert.doesNotMatch(one.request.system, /ask_user_question/)
   const limited = await call(adapter, { ...left, tools: [{ name: 'ask_user_question' }] })
   assert.match(limited.request.system, /ask_user_question/)
+  assert.doesNotMatch(limited.request.system, /clock_curr_time|clock_sleep/)
   assert.doesNotMatch(tail(limited), /clock_curr_time|clock_sleep/)
   for (const purpose of ['compaction', 'session-title']) {
     const aux = await call(adapter, { ...left, purpose })
@@ -429,6 +433,69 @@ test('time coalesces within a second, renews at 12h and resets on a change of mo
   assert.equal(deadlineAt(day, 5 * day), 6 * day)
   assert.equal(deadlineAt(10 * day, 1), day + 1)
   hooks.dispose()
+})
+
+test('a fixed limit caps renewals, coexists with earlier cuts and does not follow an independent turn', () => {
+  for (const value of [-1, 0, 1.5, Infinity]) assert.throws(() => Config({ astraMaxDurationMs: value }))
+  const clock = createClock(() => 0), a = {}
+  const cap = day + half + 1
+  assert.equal(clock.prepare(a, signal, 0, undefined, cap).until, day)
+  assert.equal(clock.prepare(a, signal, half).until, day + half)
+  assert.equal(clock.prepare(a, signal, day).until, cap)
+  assert.equal(clock.prepare(a, signal, cap).until, cap)
+  assert.equal(clock.prepare(a, new AbortController().signal, cap).until, day + cap)
+  clock.dispose()
+})
+
+test('limits survive settings edits, switches and steers and guard dispatch, retries and tool admission', async t => {
+  const start = 1_800_000_000_000
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const { agent, hooks, raw, adapter } = host({ ...config, astraMaxDurationMs: 1000 })
+  const subject = agent('limited'), ctrl = new AbortController()
+  const input = { id: 'original', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] }
+  async function enter(step, route, messages = []) {
+    const pos = { step, turn: 1 }
+    const decision = await hooks['agent/pre-step']({ ...pos, agent: subject, signal: ctrl.signal, modelSelection: route },
+      () => ({ kind: 'enter', messages }))
+    hooks['session/event'](subject.session, { type: 'step/start', data: pos, time: Date.now() })
+    return { ...route, signal: ctrl.signal, messages: decision.messages, sessionId: subject.session.id }
+  }
+  const first = await enter(1, active, [input])
+  assert.equal(first.messages[0].source.astraMaxDurationMs, 1000)
+  assert.deepEqual(input.source, { kind: 'user' })
+  assert.equal(first.messages[0].content, input.content)
+  const deadline = new Date(start + 1000).toISOString()
+  assert.ok(tail(await call(adapter, first)).includes(deadline))
+  Object.assign(raw, Config({ ...config, astraMaxDurationMs: day }))
+  hooks['loader/volatile-update']()
+  t.mock.timers.tick(500)
+  assert.equal((await call(adapter, await enter(2, normal))).wire, 'medium')
+  const retry = await enter(3, active, [input])
+  assert.equal(retry.messages[0], input)
+  assert.ok(tail(await call(adapter, retry)).includes(deadline))
+  assert.equal(hooks.guard({ agent: subject, toolStep: {} }), undefined)
+  t.mock.timers.tick(500)
+  await assert.rejects(call(adapter, retry), /固定时限/)
+  assert.match(hooks.guard({ agent: subject, toolStep: {} }), /固定时限/)
+  assert.equal(hooks.guard({ agent: subject }), undefined)
+  assert.equal(hooks.guard({ agent: agent('other'), toolStep: {} }), undefined)
+  assert.equal((await call(adapter, { ...retry, purpose: 'compaction' })).wire, 'medium')
+  await assert.rejects(enter(4, active, [input]), /固定时限/)
+  hooks.dispose()
+})
+
+test('an expired clock returns deadline promptly, with input and explicit cancellation taking precedence', async () => {
+  const clock = createClock(() => 1000)
+  const agent = {}, ctrl = new AbortController()
+  clock.prepare(agent, ctrl.signal, 0, undefined, 1000)
+  const wait = async () => JSON.parse(await clock.sleep(agent, half, signal, true))
+  assert.equal((await wait()).reason, 'deadline')
+  clock.interrupt(agent)
+  assert.equal((await wait()).reason, 'input')
+  const cancelled = new AbortController()
+  cancelled.abort()
+  await assert.rejects(clock.sleep(agent, half, cancelled.signal, true), { name: 'AbortError' })
+  clock.dispose()
 })
 
 test('clock sleep distinguishes elapsed time, new input and cancellation, with no orphan timer', async () => {

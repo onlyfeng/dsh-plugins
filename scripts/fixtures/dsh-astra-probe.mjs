@@ -112,7 +112,7 @@ async function settingsCheck(ctx) {
   assert.deepEqual(await modes(), [true, false, false, false, false])
 }
 
-async function verify(ctx, { sessionId, recover, exerciseSettings }) {
+async function verify(ctx, { sessionId, recover, limits, exerciseSettings }) {
   // Some rc.2 installs predate Astra in pi-ai's built-in model list.
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
@@ -149,6 +149,7 @@ async function verify(ctx, { sessionId, recover, exerciseSettings }) {
       const { agent } = handle
       const status = await command(agent, '/astra')
       assert.match(status.text, /\/astra recover/)
+      if (limits) assert.match(status.text, /固定上限/)
       const idle = waitIdle(ctx, agent)
       const result = await command(agent, '/astra recover')
       assert.equal(result.kind, 'success', result.text)
@@ -213,6 +214,36 @@ async function verify(ctx, { sessionId, recover, exerciseSettings }) {
     } finally { allowAgain() }
     await interrupt(ctx, agent, 'followup')
   } finally { await main.dispose() }
+
+  if (limits) {
+    const settings = ctx.get('settings')
+    const setLimit = ms => settings.update('task-clock', { astraMaxDurationMs: ms },
+      settings.describe().find(item => item.ns === 'task-clock').revision)
+    await setLimit(1000)
+    for (const scenario of ['sleep', 'retry']) {
+      const handle = await create(randomUUID())
+      try {
+        const { agent } = handle
+        const idle = waitIdle(ctx, agent)
+        agent.followup(message('limit ' + scenario))
+        await idle
+        const events = await agent.session.readEvents()
+        const reason = events.findLast(e => e.type === 'turn/end').data.reason
+        if (scenario === 'sleep') {
+          const result = events.findLast(e => e.type === 'tool/result').data.message
+          assert.equal(JSON.parse(result.content[0].text).reason, 'deadline')
+          assert.match(reason.error.message, /固定时限/)
+        } else {
+          assert.ok(events.some(e => e.type === 'llm/retry'))
+          assert.ok(!events.some(e => e.type === 'llm/retry-started'))
+          assert.equal(reason.kind, 'aborted')
+          assert.match(reason.reason.reason, /固定时限/)
+        }
+      } finally { await handle.dispose() }
+    }
+    // The next process starts without a configured limit and must keep this one.
+    await setLimit(60_000)
+  }
 
   // End just after the request has reached the test server. Only this fixture
   // process is stopped. No time tool was called in the interrupted session.

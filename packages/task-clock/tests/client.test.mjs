@@ -124,6 +124,28 @@ test('a failed catalog still permits restoring automatic detection, never saving
   assert.equal(provider().disabled, true)
 })
 
+test('time limits are independent of the route and can be cleared from automatic mode', async () => {
+  const limit = ms => ({ op: 'set', path: ['astraMaxDurationMs'], value: ms })
+  const old = { ...local, useModelDefault: false, legacyProvider: 'old' }
+  assert.deepEqual(copy(operations({ ...local, duration: 3600000 }, old)), [limit(3600000)])
+  assert.deepEqual(copy(operations({ provider: '', duration: 3600000 }, {})), [limit(3600000)])
+  assert.deepEqual(copy(operations({ provider: '', duration: 3600000 }, old)), [
+    { op: 'set', path: ['astraClock'], value: 'auto' }, limit(3600000),
+  ])
+  const { elements, writes, state } = picker({ astraMaxDurationMs: 12345 })
+  const select = () => elements().filter(el => el.type === 'select').at(-1).props
+  assert.equal(select().value, 12345)
+  select().onChange({ target: { value: '0' } })
+  const save = () => elements().find(el => el.type === 'button' && el.children.includes('save')).props
+  await save().onClick()
+  assert.deepEqual(copy(writes), [[[{ op: 'unset', path: ['astraMaxDurationMs'] }], 9]])
+  select().onChange({ target: { value: '1800000' } })
+  state.revision++
+  assert.equal(save().disabled, true)
+  await save().onClick()
+  assert.equal(writes.length, 1)
+})
+
 test('one save fences the revision, preserves the legacy model and never rewrites provider profiles', async () => {
   const writes = []
   const form = { mutate(ops, revision) { writes.push([ops, revision]); return Promise.resolve(true) } }
