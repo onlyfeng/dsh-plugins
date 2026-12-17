@@ -62,11 +62,16 @@ function withChoice(info, config, base) {
   }
 }
 
-async function* explainRejection(stream) {
+async function* persistentStream(stream) {
   for await (const chunk of stream) {
     const reason = chunk.type === 'finish' && chunk.reason
     const failure = reason?.kind === 'error' && reason.failure
-    if (failure?.status === 400 && /\bunsupported reasoning effort\s*:?\s*["']?disabled\b/i.test(failure.message)) {
+    // Responses can report a gateway limit inside a successful HTTP stream.
+    // Leave scheduling, retry limits and cancellation to DSH's provider policy.
+    if (failure?.code === 'PI_AI_ERROR' && failure.status === undefined &&
+        /^(?:Error Code )?gateway_concurrency_limit:/i.test(failure.message)) {
+      yield { ...chunk, reason: { ...reason, failure: { ...failure, code: 'RATE_LIMIT' } } }
+    } else if (failure?.status === 400 && /\bunsupported reasoning effort\s*:?\s*["']?disabled\b/i.test(failure.message)) {
       const message = failure.message + '\nAstra Persistent requires a Responses route that accepts reasoning.effort="disabled". Check the route or select a fixed effort.'
       yield { ...chunk, reason: { ...reason, failure: { ...failure, message } } }
     } else yield chunk
@@ -129,7 +134,7 @@ export function decorate(base, config, runtime) {
     if (!local && !isAstra(request.model)) return plain.stream(request)
     const planned = runtime.plan(request, efforts)
     if (!planned.persistent) return plain.stream(planned.request)
-    return explainRejection(local.stream({ ...planned.request, reasoningEffort: efforts.base }))
+    return persistentStream(local.stream({ ...planned.request, reasoningEffort: efforts.base }))
   }
 
   const proxy = new Proxy(base, {
