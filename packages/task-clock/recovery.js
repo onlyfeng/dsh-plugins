@@ -1,9 +1,23 @@
 import { randomUUID } from 'node:crypto'
 import { isAstra, persistent, selected } from './astra-adapter.js'
-import { deadlineAt } from './clock.js'
+import { deadlineAt, expired, limitReached } from './clock.js'
 
 const recovery = 'astra-recovery'
 const queued = 'astra-recovery-pending'
+
+// Pair a single duration with DSH's durable step/start timestamp. Do not
+// put a running timestamp in the user's text or rebuild it from live settings.
+export function markLimit(messages, duration) {
+  const input = messages.find(m => m.source?.kind === 'user')
+  if (input) return messages.map(m => m === input
+    ? { ...m, source: { ...m.source, astraMaxDurationMs: duration } } : m)
+  // Switching into Persistent during a tool loop can have no new user input.
+  return [...messages, {
+    id: randomUUID(), role: 'user',
+    source: { kind: 'astra-limit', form: 'notice', summary: 'Persistent time limit', astraMaxDurationMs: duration },
+    content: [{ type: 'text', text: 'A local time limit applies to this task only.' }],
+  }]
+}
 
 // Queuing a command does not prove that a persistent step consumed it.
 // Only the message returned to DSH from an admitted step becomes evidence.
@@ -68,7 +82,7 @@ export async function interrupted(session, config) {
   // Only a header in this turn confirms admission. Tool continuations may
   // reuse it until a selection change or fresh input requires another one.
   let route, changed = false
-  let deadline, at, notice, admitted = false
+  let deadline, at, notice, expiresAt, admitted = false
   function commitStep() {
     if (at === undefined) return
     // The notice belongs to the step that consumed it. That step can admit
@@ -79,10 +93,11 @@ export async function interrupted(session, config) {
           previousModel(events, start, notice, config) === route.model))) {
       admitted = true
       restored = notice.deadline
+      if (Number.isSafeInteger(notice.expiresAt)) expiresAt = notice.expiresAt
     }
     notice = undefined
     deadline = route?.provider === target.provider && route.model === target.model && selected(config, route)
-      ? deadlineAt(deadline ?? restored, at)
+      ? deadlineAt(deadline ?? restored, at, expiresAt)
       : undefined
   }
   for (let i = start + 1; i < end; i++) {
@@ -98,6 +113,11 @@ export async function interrupted(session, config) {
     if (event.type === 'request/header' && at !== undefined) route = event.data.header.config
     if (event.type === 'user/message' && at !== undefined) {
       const source = event.data.source
+      if ((source?.kind === 'user' || source?.kind === 'astra-limit') && expiresAt === undefined &&
+          Number.isSafeInteger(source.astraMaxDurationMs) && source.astraMaxDurationMs > 0 &&
+          Number.isFinite(new Date(at + source.astraMaxDurationMs).getTime())) {
+        expiresAt = at + source.astraMaxDurationMs
+      }
       if (source?.kind === 'user' || source?.kind === recovery || source?.kind === queued) route = undefined
       if (source?.kind === recovery && source.sessionId === session.id &&
           source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline)) notice = source
@@ -106,10 +126,12 @@ export async function interrupted(session, config) {
   }
   commitStep()
   if (!admitted || !deadline) return
-  return { sessionId: session.id, turn: last.data.turn, deadline, provider: target.provider, model: target.model }
+  return { sessionId: session.id, turn: last.data.turn, deadline, provider: target.provider, model: target.model,
+    ...(expiresAt === undefined ? {} : { expiresAt }) }
 }
 
 const idle = agent => agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
+const limitText = time => time.expiresAt === undefined ? '' : '，固定上限为 ' + new Date(time.expiresAt).toISOString()
 
 export function recoveryCommand(config, primary, current, pending, enabled, agents) {
   return {
@@ -125,13 +147,15 @@ export function recoveryCommand(config, primary, current, pending, enabled, agen
         return { kind: 'error', text: '请先在目标 Astra 模型上选择 Persistent 档位。' }
       }
       const live = current(agent)
-      if (action === 'status' && live) return { kind: 'success', text: 'Astra Persistent 运行中，当前截止时间为 ' + live.deadline }
+      if (action === 'status' && live) return { kind: 'success', text: limitReached(live.expiresAt)
+        ? expired : 'Astra Persistent 运行中，当前截止时间为 ' + live.deadline + limitText(live) }
       if (!idle(agent)) return { kind: 'error', text: '会话有进行中或排队的任务。' }
       const saved = await interrupted(agent.session, config)
       signal.throwIfAborted()
       if (!saved || saved.provider !== selection.provider || saved.model !== selection.model) {
         return action === 'status'
-          ? { kind: 'success', text: '已选择 Astra Persistent。下一项任务会单独计时。' }
+          ? { kind: 'success', text: '已选择 Astra Persistent。下一项任务会单独计时。' +
+              (config.astraMaxDurationMs ? '每轮固定上限为 ' + config.astraMaxDurationMs / 1000 + ' 秒。' : '') }
           : { kind: 'error', text: '当前路由没有可恢复的意外中断任务。' }
       }
       // readEvents can finish after another continuation has run to completion.
@@ -140,8 +164,9 @@ export function recoveryCommand(config, primary, current, pending, enabled, agen
       if (boundary.lastTurn !== saved.turn || boundary.openTurnStartSeq !== null) {
         return { kind: 'error', text: '任务轮次已变化，请重新查看 /astra。' }
       }
+      if (limitReached(saved.expiresAt)) return { kind: action === 'status' ? 'success' : 'error', text: expired }
       if (action === 'status') {
-        return { kind: 'success', text: '上轮意外中断，原截止时间为 ' + new Date(saved.deadline).toISOString() + '。用 /astra recover 继续。' }
+        return { kind: 'success', text: '上轮意外中断，原截止时间为 ' + new Date(saved.deadline).toISOString() + limitText(saved) + '。用 /astra recover 继续。' }
       }
       const latest = agent.model.current()
       if (!idle(agent) || !enabled(agent) || latest.provider !== saved.provider || latest.model !== saved.model || pending.has(agent)) {

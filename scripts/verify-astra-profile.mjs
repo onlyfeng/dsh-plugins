@@ -18,6 +18,7 @@ assert.equal(name, '@deepseek-ai/dsh')
 const source = process.argv[3] ? resolve(process.argv[3]) : fileURLToPath(new URL('../packages/task-clock', import.meta.url))
 const clock = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'))
 assert.equal(clock.name, '@onlyfeng/dsh-task-clock')
+const limits = semver.gte(clock.version, '0.4.0')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
 const sandbox = profileSandbox('probe')
@@ -44,7 +45,12 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify({ error: { message: 'Unsupported reasoning effort: disabled' } }))
     return
   }
-  const item = [0, 1, 13, 15, 18, 20, 21].includes(i)
+  if (limits && i === 25) {
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '5' })
+    res.end(JSON.stringify({ error: { message: 'Rate limit reached', code: 'rate_limit_exceeded' } }))
+    return
+  }
+  const item = [0, 1, 13, 15, 18, 20, 21].includes(i) || (limits && i === 24)
     ? { type: 'function_call', id: 'fc_' + i, call_id: 'call_' + i, name: i ? 'clock_sleep' : 'clock_curr_time',
         arguments: i ? JSON.stringify({ duration_ms: i === 1 || i === 21 ? 10 : 30000 }) : '{}' }
     : { type: 'message', id: 'msg_' + i, role: 'assistant', content: [{ type: 'output_text', text: 'done', annotations: [] }] }
@@ -76,7 +82,7 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy' } }
       : { id: 'task-clock', disabled: false },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
@@ -126,7 +132,7 @@ try {
     assert.equal(ordinary.reasoning.effort, 'medium')
   }
   const expected = ['disabled', 'disabled', 'disabled', ...levels, 'medium', 'medium', 'disabled', 'medium', 'medium',
-    ...Array(14).fill('disabled')]
+    ...Array(limits ? 16 : 14).fill('disabled')]
   assert.deepEqual(requests.map(r => r.body.reasoning?.effort), expected)
   const deadlines = requests.map(({ path, body, credential, routeHeader }, i) => {
     assert.equal(path, '/v1/responses')
@@ -141,7 +147,13 @@ try {
     if (!active) return
     const tail = body.input.at(-1)
     assert.equal(tail.role, 'developer')
-    assert.equal(tail.content.includes('clock_sleep'), i !== 17)
+    const prefix = JSON.stringify([body.instructions, ...body.input.slice(0, -1)])
+    assert.equal((limits ? prefix : tail.content).includes('Use clock_sleep'), i !== 17)
+    if (limits) {
+      assert.doesNotMatch(tail.content, /clock_sleep|clock_curr_time/)
+      assert.equal(tail.content.includes('Fixed limit'), i >= 24 && i <= 27)
+    }
+    assert.doesNotMatch(JSON.stringify(body), /astraMaxDurationMs|expiresAt/)
     assert.match(tail.content, /<current_time_reminder>/)
     const deadline = /The task deadline is (.+Z)\./.exec(tail.content)?.[1]
     assert.ok(deadline)

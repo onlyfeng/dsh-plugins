@@ -1,6 +1,6 @@
-import { createClock, createTools } from './clock.js'
+import { createClock, createTools, expired, limitReached } from './clock.js'
 import { intercept, isAstra, selected, targeted } from './astra-adapter.js'
-import { admitRecovery, recoveryCommand } from './recovery.js'
+import { admitRecovery, markLimit, recoveryCommand } from './recovery.js'
 
 function primary(agent) {
   const header = agent?.session?.header
@@ -10,23 +10,23 @@ function primary(agent) {
 
 const visible = (request, name) => request.tools?.some(tool => tool.name === name && !tool.deferLoading)
 
-function instructions(request) {
+function instructions(request, [read, sleep]) {
   return [
-    'Follow the user’s outcome, scope and corrections. Inspect the relevant code and context before acting. Verify results and report limitations.',
-    'After context compaction, continue from the last verified state. Use independent tools in parallel when useful. Share material findings during longer work.',
+    'Respect the user’s scope, corrections, shorter limits and stops. Inspect relevant context. Continue useful work until verified or blocked on the user. Finish early when done.',
+    'Resume from verified state after compaction. Parallelize independent tools when useful. Share material findings and limitations.',
+    'The local 24-hour deadline renews on the next step after 12 hours, subject to any fixed limit. Prefer completion signals.',
+    visible(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline.',
+    visible(request, sleep.name) && 'Use ' + sleep.name + ' only for necessary waits. New input wakes it. Keep the next check and stopping condition in context and check the result on wake.',
     visible(request, 'ask_user_question') && 'When an unresolved decision belongs to the user, use ask_user_question, including at the end of a turn. Follow the dedicated plan approval flow when applicable.',
   ].filter(Boolean).join('\n')
 }
 
-function reminder(request, time, [read, sleep]) {
+function reminder(time) {
   return [
     '<persistent_mode>',
-    'Continue useful work until the requested outcome is verified or further progress requires the user. Respect shorter limits, course changes and stops. Finish early when done.',
-    'The local 24-hour budget renews at the next step after 12 hours. Prefer completion signals. Keep the next check and stopping condition in context.',
-    visible(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline.',
-    visible(request, sleep.name) && 'Use ' + sleep.name + ' only when waiting is necessary. New input wakes the wait. Check the result after waking.',
-    '</persistent_mode>',
     'The task deadline is ' + time.deadline + '.',
+    time.expiresAt !== undefined && 'Fixed limit: ' + new Date(time.expiresAt).toISOString() + '. Finish before it.',
+    '</persistent_mode>',
     '<current_time_reminder>It is ' + time.time + '.</current_time_reminder>',
   ].filter(Boolean).join('\n')
 }
@@ -49,6 +49,9 @@ export function applyAstra(ctx, config) {
   // also match a concurrent title, compaction or side request.
   const steps = new Map()
   const pending = new WeakMap()
+  // DSH keeps the same signal across steps, steers and model changes.
+  // Only the rolling clock is route-specific.
+  const limits = new WeakMap()
   function find(agent) {
     const step = steps.get(agent.session.id)
     return step?.agent === agent ? step : undefined
@@ -56,6 +59,7 @@ export function applyAstra(ctx, config) {
   function finish(agent) {
     clock.finish(agent)
     pending.delete(agent)
+    clearTimeout(find(agent)?.retryTimer)
     if (find(agent)) steps.delete(agent.session.id)
   }
   ctx.on('agent/pre-step', async ({ agent, modelSelection, signal, turn, step }, next) => {
@@ -70,34 +74,56 @@ export function applyAstra(ctx, config) {
     pending.delete(agent)
     const root = primary(agent)
     const active = root && selected(config, modelSelection) && runtime.supports(modelSelection)
-    const valid = active && saved && saved.provider === route && saved.model === model
+    const valid = active && saved && saved.provider === route && saved.model === model && !limitReached(saved.expiresAt)
     const { decision, restored } = admitRecovery(proposed, valid ? saved : undefined, route === config.legacyProvider)
     if (decision.kind === 'reject' || !targeted(config, route, model)) {
       finish(agent)
       return decision
     }
     if (!active || find(agent)?.route !== route || find(agent)?.model !== model) clock.finish(agent)
-    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, modelSelection })
+    // Throwing before step/start returns claimed input to DSH's inbox. A
+    // reject decision would silently settle a steer that just arrived.
+    if (active && limitReached(limits.get(signal))) throw new Error(expired)
+    const duration = active && !limits.has(signal) && restored === undefined ? config.astraMaxDurationMs : undefined
+    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, modelSelection,
+      duration, expiresAt: restored !== undefined ? saved.expiresAt : limits.get(signal) })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
     // recovery. Tool-only steps can keep the current series.
-    if (active && (step === 1 || restored !== undefined || decision.messages.some(m => m.source?.kind === 'user'))) {
-      return { ...decision, startsRequestSeries: true }
+    if (active && (step === 1 || duration || restored !== undefined || decision.messages.some(m => m.source?.kind === 'user'))) {
+      const messages = duration && (step > 1 || decision.messages.length) ? markLimit(decision.messages, duration) : decision.messages
+      return { ...decision, messages, startsRequestSeries: true }
     }
     return decision
   })
   ctx.on('session/event', (session, event) => {
-    if (event.type !== 'step/start' && event.type !== 'turn/end') return
+    if (!['step/start', 'turn/end', 'llm/retry', 'llm/retry-started'].includes(event.type)) return
     const step = steps.get(session.id)
     if (step?.agent.session !== session || step.turn !== event.data.turn) return
     if (event.type === 'turn/end') finish(step.agent)
-    else if (step.active && event.data.step === step.step) {
-      step.time = clock.prepare(step.agent, step.signal, event.time, step.restored)
+    else if (step.active && event.data.step === step.step && event.type === 'step/start') {
+      if (step.duration) step.expiresAt = event.time + step.duration
+      limits.set(step.signal, step.expiresAt)
+      step.time = clock.prepare(step.agent, step.signal, event.time, step.restored, step.expiresAt)
+    } else if (step.active && event.data.step === step.step && step.expiresAt !== undefined) {
+      clearTimeout(step.retryTimer)
+      // End only a host retry wait that would outlast the fixed limit.
+      const remaining = step.expiresAt - Date.now()
+      if (event.type === 'llm/retry' && event.data.delayMs >= remaining) {
+        step.retryTimer = setTimeout(() => {
+          if (find(step.agent) === step && step.active && !step.signal.aborted) {
+            step.agent.cancel({ kind: 'hook', reason: expired }, { keepInbox: true })
+          }
+        }, Math.max(0, remaining))
+      }
     }
   }, { global: true })
   ctx.on('agent/inbox/inserted', ({ agent }) => clock.interrupt(agent))
   ctx.on('agent/status', ({ agent, status }) => { if (status === 'idle') finish(agent) })
   ctx.on('agent/disposed', ({ agent }) => finish(agent))
+  ctx.tools.guard(({ agent, toolStep }) => {
+    if (agent && toolStep && limitReached(find(agent)?.time?.expiresAt)) return expired
+  })
 
   let warned = false
   const runtime = {
@@ -138,9 +164,10 @@ export function applyAstra(ctx, config) {
         } }
       }
       if (!local) return { request }
-      const system = [request.system, instructions(request)].filter(Boolean).join('\n\n')
       if (!runtime.live || !step.active || !step.time) throw new Error('Astra Persistent has no active task clock')
-      const text = reminder(request, step.time, tools)
+      if (limitReached(step.expiresAt)) throw new Error(expired)
+      const system = [request.system, instructions(request, tools)].filter(Boolean).join('\n\n')
+      const text = reminder(step.time)
       const update = { role: 'developer', source: { kind: 'task-clock' }, content: [{ type: 'text', text }] }
       return { persistent: true, request: { ...request, system, messages: [...request.messages, update] } }
     },
@@ -158,6 +185,7 @@ export function applyAstra(ctx, config) {
   intercept(ctx, config, runtime)
   ctx.effect(() => () => {
     runtime.live = false
+    for (const step of steps.values()) clearTimeout(step.retryTimer)
     steps.clear()
     clock.dispose()
   })

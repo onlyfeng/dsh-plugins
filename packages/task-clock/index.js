@@ -10,6 +10,7 @@ export const Config = z.object({
   model: z.string().volatile(),
   toolPrefix: z.string(),
   astraClock: z.union(['off', 'local', 'auto']).volatile(),
+  astraMaxDurationMs: z.number().step(1).min(1).max(8_000_000_000_000_000).volatile(),
   useModelDefault: z.boolean().volatile(),
   legacyProvider: z.string().volatile(),
   legacyModel: z.string().volatile(),
@@ -22,6 +23,7 @@ export function settings(raw) {
   return {
     get provider() { return read(raw.provider) },
     get model() { return read(raw.model) },
+    get astraMaxDurationMs() { return read(raw.astraMaxDurationMs) },
     get useModelDefault() { return read(raw.useModelDefault) },
     get astraClock() {
       return read(raw.astraClock) ?? (this.provider == null && this.model == null ? 'auto' : 'off')

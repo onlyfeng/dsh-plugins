@@ -6,12 +6,15 @@ export const maxSleepMs = 12 * hour
 const budgetMs = 24 * hour
 
 // Live requests and recovery fold the same durable step timestamps.
-export function deadlineAt(previous, at) {
+export function deadlineAt(previous, at, expiresAt = Infinity) {
   if (!Number.isSafeInteger(previous) || previous > at + budgetMs || at >= previous - maxSleepMs) {
-    return at + budgetMs
+    return Math.min(at + budgetMs, expiresAt)
   }
-  return previous
+  return Math.min(previous, expiresAt)
 }
+
+export const expired = 'Astra Persistent 已达到本轮固定时限。请发送新任务继续。'
+export const limitReached = (expiresAt, at = Date.now()) => expiresAt !== undefined && at >= expiresAt
 
 export function guidance(read, sleep) {
   return [
@@ -31,16 +34,16 @@ export function createClock(now = Date.now) {
     active.delete(agent)
   }
 
-  function prepare(agent, signal, at = now(), restored) {
+  function prepare(agent, signal, at = now(), restored, expiresAt) {
     if (!agent || signal.aborted) return
     let turn = active.get(agent)
     if (turn?.signal !== signal) {
       finish(agent)
-      turn = { signal, until: restored, input: new AbortController(), notified: new Set() }
+      turn = { signal, until: restored, expiresAt, input: new AbortController(), notified: new Set() }
       active.set(agent, turn)
     }
     if (turn.input.signal.aborted) turn.input = new AbortController()
-    const until = deadlineAt(turn.until, at)
+    const until = deadlineAt(turn.until, at, turn.expiresAt)
     if (!turn.time || until !== turn.until || at < turn.tick || at - turn.tick >= 1000) {
       turn.tick = at
       turn.time = new Date(at).toISOString()
@@ -74,13 +77,23 @@ export function createClock(now = Date.now) {
     if (agent.inbox?.nextStep?.length || queued().some(m => !turn.notified.has(key(m)))) input.abort()
     const wake = AbortSignal.any([signal, turn.signal, input.signal])
     const start = performance.now()
+    const remaining = turn.expiresAt === undefined ? Infinity : turn.expiresAt - now()
     try {
-      await delay(duration, undefined, { signal: wake })
+      if (duration < remaining) await delay(duration, undefined, { signal: wake })
+      else {
+        // A timer may wake just before the wall clock reaches the limit.
+        let ms = remaining
+        while (ms > 0) {
+          await delay(Math.ceil(ms), undefined, { signal: wake })
+          ms = Math.min(turn.expiresAt - now(), start + duration - performance.now())
+        }
+      }
     } catch (error) {
       if (!wake.aborted) throw error
     }
     const elapsed_ms = Math.round(performance.now() - start)
-    const time = new Date(now()).toISOString()
+    const end = now()
+    const time = new Date(end).toISOString()
     if (input.signal.aborted && turn.input === input) {
       turn.notified = new Set(queued().map(key))
       turn.input = new AbortController()
@@ -89,7 +102,8 @@ export function createClock(now = Date.now) {
       signal.throwIfAborted()
       turn.signal.throwIfAborted()
       if (active.get(agent) !== turn) throw new Error('Task clock is inactive')
-      return JSON.stringify({ reason: wake.aborted ? 'input' : 'elapsed', elapsed_ms, current: time, deadline: turn.deadline })
+      const reason = wake.aborted ? 'input' : limitReached(turn.expiresAt, end) ? 'deadline' : 'elapsed'
+      return JSON.stringify({ reason, elapsed_ms, current: time, deadline: turn.deadline })
     }
     return JSON.stringify({
       status: wake.aborted ? 'interrupted' : 'completed',
