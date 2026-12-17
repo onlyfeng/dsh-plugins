@@ -20,6 +20,7 @@ const clock = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'))
 assert.equal(clock.name, '@onlyfeng/dsh-task-clock')
 const limits = semver.gte(clock.version, '0.4.0')
 const toggle = semver.gte(clock.version, '0.5.0')
+const concurrency = semver.gte(clock.version, '0.5.1')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
 const sandbox = profileSandbox('probe')
@@ -30,17 +31,28 @@ const levels = ['low', 'medium', 'high', 'xhigh', 'max']
 const sessionId = randomUUID()
 const requests = []
 const inherited = []
+let throttled
 
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const list = req.headers['x-astra-fixture'] === 'inherited' ? inherited : requests
   const i = list === inherited ? 100 + list.length : requests.length
-  list.push({
+  const request = {
     path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()),
     credential: req.headers.authorization === 'Bearer fixture',
     routeHeader: req.headers['x-astra-fixture'],
-  })
+  }
+  // Fail once after the first clock call, then let DSH retry that same step.
+  if (concurrency && i === 1 && !throttled) {
+    throttled = request
+    const error = { code: 'gateway_concurrency_limit', message: 'Too many requests in flight' }
+    const failed = { type: 'response.failed', response: { id: 'resp_limit', status: 'failed', error } }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end('data: ' + JSON.stringify(failed) + '\n\n')
+    return
+  }
+  list.push(request)
   if (i === 16) {
     res.writeHead(400, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: { message: 'Unsupported reasoning effort: disabled' } }))
@@ -84,7 +96,7 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy' } }
       : { id: 'task-clock', disabled: false },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
@@ -162,6 +174,10 @@ try {
     return deadline
   })
   assert.equal(new Set(deadlines.slice(0, 3)).size, 1)
+  if (concurrency) {
+    assert.equal(throttled.body.reasoning.effort, 'disabled')
+    assert.ok(throttled.body.input.at(-1).content.includes(deadlines[1]))
+  }
   assert.equal(deadlines[13], deadlines[14])
   assert.notEqual(deadlines[14], deadlines[15])
   assert.equal(new Set(deadlines.slice(20, 23)).size, 1)
@@ -169,7 +185,7 @@ try {
   const recovery = toggle ? deadlines.slice(0, -4) : deadlines
   assert.equal(recovery.at(-3), recovery.at(-2))
   assert.notEqual(recovery.at(-1), recovery.at(-2))
-  console.log('Astra verified with DSH ' + version + ' across two processes and ' + (requests.length + inherited.length) + ' local Responses requests.')
+  console.log('Astra verified with DSH ' + version + ' across two processes and ' + (requests.length + inherited.length + Number(!!throttled)) + ' local Responses requests.')
 } finally {
   server.closeAllConnections()
   server.close()

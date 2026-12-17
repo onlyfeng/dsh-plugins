@@ -658,6 +658,32 @@ test('queued follow-ups wake once per message, including input arriving during a
   clock.dispose()
 })
 
+test('only a Persistent stream with the gateway concurrency code delegates to the host rate-limit policy', async () => {
+  const { hooks, adapter, agent, step } = host()
+  const request = await step(agent('concurrency'))
+  const prepared = await adapter.prepareCall(request.provider, request.model, request.signal)
+  const message = 'gateway_concurrency_limit: Too many requests in flight'
+  const failure = { code: 'PI_AI_ERROR', message, requestId: 'req_1', providerRetryAfterMs: 250 }
+  const finish = async (input, error) => {
+    const events = await Array.fromAsync(prepared.stream({ ...input, failure: error }))
+    assert.equal(events.length, 2)
+    return events[1].reason.failure
+  }
+  for (const prefix of ['', 'Error Code ']) {
+    const error = Object.freeze({ ...failure, message: prefix + message })
+    assert.deepEqual(await finish(request, error), { ...error, code: 'RATE_LIMIT' })
+  }
+  for (const other of [
+    { ...failure, message: 'invalid_model: ' + message },
+    { ...failure, message: 'Concurrency limit exceeded' },
+    { ...failure, code: 'QUOTA_EXCEEDED' },
+    { ...failure, status: 403 },
+  ]) assert.equal(await finish(request, other), other)
+  assert.equal(await finish({ ...request, purpose: 'session-title' }, failure), failure)
+  assert.equal(await finish({ ...request, reasoningEffort: 'high' }, failure), failure)
+  hooks.dispose()
+})
+
 test('only an explicit disabled-effort 400 gets a hint, with original details and no retry', async () => {
   const { hooks, adapter, agent, step } = host()
   const req = await step(agent('reject'))
