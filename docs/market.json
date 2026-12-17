@@ -520,7 +520,7 @@
         "en": "Persistent Mode and Task Clock",
         "zh": "Persistent 持续模式与任务时钟"
       },
-      "description": "Add Persistent to compatible GPT-6.3 Astra and Astra Fast Responses routes. Track time, interrupt waits and manually resume interrupted tasks. Other models can use the task clock separately.",
+      "description": "Add Persistent to compatible GPT-6.3 Astra and Astra Fast Responses routes. Set optional task time limits, interrupt waits and resume interrupted tasks. Other models can use the task clock separately.",
       "author": "onlyfeng",
       "homepage": "https://github.com/onlyfeng/dsh-plugins/tree/main/packages/task-clock#readme",
       "repository": {
@@ -544,9 +544,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.3.3"
+        "latest": "0.4.0"
       },
       "versions": [
+        {
+          "version": "0.4.0",
+          "publishTimestamp": 1797479824,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "70c8d2e40e8b755f428d38d962fd37de050ac484",
+            "path": "packages/task-clock"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.2 <=0.3.0"
+          }
+        },
         {
           "version": "0.3.3",
           "publishTimestamp": 1797437722,
