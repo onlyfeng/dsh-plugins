@@ -29,7 +29,9 @@ class PiAiAdapter {
   constructor(config) { this.config = config }
   async resolveModel(provider, id) {
     const profile = this.config.profiles().get(provider)
-    return { provider, id, reasoning: { efforts: levels.map(id => ({ id })), defaultEffort: profile?.reasoning } }
+    const map = profile?.piProvider.getModels().find(m => m.id === id)?.thinkingLevelMap
+    const offered = levels.filter(level => map?.[level] !== null)
+    return { provider, id, reasoning: { efforts: offered.map(id => ({ id })), defaultEffort: profile?.reasoning } }
   }
   async prepareCall(provider, id) {
     const profile = this.config.profiles().get(provider)
@@ -63,7 +65,7 @@ function host(input = config) {
     logger: { warn: message => assert.fail(message) },
     effect(setup) { hooks.dispose = setup() },
     tools: { include(obj) { hooks.tools = obj }, guard(fn) { hooks.guard = fn } },
-    commands: { register(obj) { hooks.command = obj } },
+    commands: { register(obj) { hooks[obj.name === 'astra' ? 'command' : obj.name] = obj } },
     inject(deps, fn) { fn(deps.includes('llm') ? child : ctx) },
     on(key, fn) { hooks[key] = fn },
     provide(key) { hooks.service = key },
@@ -73,8 +75,16 @@ function host(input = config) {
   assert.equal(adapters.get('other').adapter, foreign)
   const adapter = adapters.get('example').adapter
   function agent(id, selection = active, header = {}) {
+    const session = { id, header: { id, ...header } }
     return {
-      model: { current: () => selection }, session: { id, header: { id, ...header } },
+      session,
+      model: {
+        current: () => selection,
+        select(value) {
+          selection = value
+          hooks['session/event'](session, { type: 'model/selection', data: value })
+        },
+      },
       status: 'idle', inbox: { nextStep: [], nextTurn: [] },
     }
   }
@@ -141,7 +151,7 @@ test('the local picker checks inherited profiles without exposing settings or hi
   assert.deepEqual(await read(), [{ ...row, status: 'role' }])
   model.compat.supportsDeveloperRole = true
   model.thinkingLevelMap.medium = 'disabled'
-  assert.deepEqual(await read(), [{ ...row, status: 'medium' }])
+  assert.deepEqual(await read(), [{ ...row, status: 'efforts' }])
   model.api = 'openai-completions'
   assert.deepEqual(await read(), [{ ...row, status: 'protocol' }])
   hooks['binding/dispose']()
@@ -193,6 +203,115 @@ test('enabling an empty row detects compatible models, including multiple Astra 
   assert.equal(ordinary.request.system, 'original')
   assert.equal(ordinary.request.messages, medium.messages)
   hooks['binding/dispose']()
+})
+
+test('the toggle restores explicit and default selections per session and route without starting a turn', () => {
+  const { hooks, agent, routes } = host({})
+  const profile = routes.get('example')
+  const [entry] = profile.piProvider.getModels()
+  const fast = { ...normal, model: active.model + '-fast', reasoningEffort: 'max' }
+  profile.piProvider.getModels = () => [entry, { ...entry, id: fast.model }]
+  const high = { ...normal, reasoningEffort: 'high' }
+  const automatic = { provider: active.provider, model: active.model }
+  const a = agent('one', high), b = agent('two', automatic)
+  const toggle = subject => assert.equal(hooks.persistent.handler({ agent: subject, rawInput: '', signal }).kind, 'success')
+  toggle(a)
+  assert.deepEqual(a.model.current(), active)
+  assert.deepEqual(b.model.current(), automatic)
+  toggle(b)
+  a.model.select(fast)
+  toggle(a)
+  assert.equal(a.model.current().reasoningEffort, 'persistent')
+  toggle(a)
+  assert.deepEqual(a.model.current(), fast)
+  a.model.select(active)
+  toggle(a)
+  assert.deepEqual(a.model.current(), high)
+  toggle(b)
+  assert.deepEqual(b.model.current(), automatic)
+  assert.deepEqual(a.inbox, { nextStep: [], nextTurn: [] })
+  toggle(a)
+  a.model.select(normal)
+  a.model.select(active)
+  toggle(a)
+  assert.deepEqual(a.model.current(), normal)
+  a.model.select({ ...normal, reasoningEffort: 'off' })
+  toggle(a)
+  toggle(a)
+  assert.equal(a.model.current().reasoningEffort, 'off')
+  hooks.dispose()
+})
+
+test('a toggle rejects queued work, side sessions, old routes, invalid input and unavailable models', () => {
+  const { hooks, agent } = host()
+  const queued = agent('queued'), running = agent('running')
+  queued.inbox.nextTurn.push({})
+  running.status = 'running'
+  for (const subject of [queued, running, agent('side', active, { origin: 'side' }),
+    agent('child', active, { origin: 'subagent' }), agent('legacy', legacy),
+    agent('unsupported', { ...normal, model: 'other' }), agent('missing', null)]) {
+    const before = subject.model.current()
+    assert.equal(hooks.persistent.handler({ agent: subject, rawInput: '', signal }).kind, 'error')
+    assert.equal(subject.model.current(), before)
+  }
+  const subject = agent('args', normal)
+  assert.equal(hooks.persistent.handler({ agent: subject, rawInput: 'on', signal }).kind, 'error')
+  assert.throws(() => hooks.persistent.handler({ agent: subject, rawInput: '', signal: AbortSignal.abort() }), /abort/i)
+  assert.deepEqual(subject.model.current(), normal)
+  hooks.dispose()
+})
+
+test('partial catalogs add only Persistent and use live ordinary levels after a model edit', async () => {
+  const { hooks, agent, step, adapter, reload } = host()
+  const subject = agent('partial', { ...normal, reasoningEffort: 'high' })
+  const toggle = () => hooks.persistent.handler({ agent: subject, rawInput: '', signal })
+  assert.equal(toggle().kind, 'success')
+  for (const [offered, preferred, fallback] of [
+    [['low', 'max'], 'max', 'max'], [['low', 'xhigh'], undefined, 'low'], [['high'], undefined, 'high'],
+    [['xhigh'], undefined, 'xhigh'], [['max'], undefined, 'max'], [['medium', 'high'], 'high', 'high'],
+  ]) {
+    const next = profiles()
+    const profile = next.get(normal.provider)
+    const entry = profile.piProvider.getModels()[0]
+    const map = Object.fromEntries(levels.map(id => [id, offered.includes(id) ? id : null]))
+    entry.thinkingLevelMap = { ...map }
+    profile.reasoning = preferred
+    reload(next)
+    const info = await adapter.resolveModel(normal.provider, normal.model)
+    assert.deepEqual(info.reasoning.efforts.map(e => e.id), [...offered, 'persistent'])
+    assert.equal(info.reasoning.defaultEffort, preferred)
+    assert.equal((await (await hooks.route.fetch()).json())[0].status, 'available')
+    const main = await step(subject)
+    assert.equal((await call(adapter, main)).wire, 'disabled')
+    const side = await step(agent('side', active, { origin: 'side' }))
+    assert.equal((await call(adapter, side)).wire, fallback)
+    const plain = await call(adapter, { ...side, reasoningEffort: offered[0] })
+    assert.equal(plain.wire, offered[0])
+    assert.deepEqual(entry.thinkingLevelMap, map)
+    hooks['agent/status']({ agent: subject, status: 'idle' })
+    assert.equal(toggle().kind, 'success')
+    assert.equal(subject.model.current().reasoningEffort, fallback)
+    subject.model.select(active)
+  }
+  hooks.dispose()
+})
+
+test('tool-free TUI side calls stay ordinary while unrelated unadmitted calls still fail', async () => {
+  const { hooks, agent, adapter, routes, step } = host()
+  routes.get('example').reasoning = 'high'
+  const request = await step(agent('main'))
+  const side = kind => ({ ...request, tools: undefined, signal,
+    messages: [{ role: 'user', source: { kind }, content: [{ type: 'text', text: 'question' }] }] })
+  for (const [kind, wire] of [['dsh-tui-btw', 'high'], ['dsh-tui-recap', 'medium']]) {
+    const result = await call(adapter, side(kind))
+    assert.equal(result.wire, wire)
+    assert.equal(result.request.tools, undefined)
+    assert.doesNotMatch(JSON.stringify(result.request), /persistent_mode|current_time_reminder/)
+    await assert.rejects(call(adapter, { ...side(kind), tools: request.tools }), /active DSH/)
+  }
+  await assert.rejects(call(adapter, side('user')), /active DSH/)
+  assert.equal((await call(adapter, request)).wire, 'disabled')
+  hooks.dispose()
 })
 
 test('hot binding follows a replacement, restores owned adapters and leaves later registrations alone', async () => {

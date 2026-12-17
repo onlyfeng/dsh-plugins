@@ -55,15 +55,27 @@ test('the local picker accepts resolved models and distinguishes registration fr
       model('unrelated', 'medium'), model(id, 'medium', ...(provider === 'main' ? ['persistent'] : [])),
     ],
   })) }
-  const statuses = ['available', 'available', 'protocol', 'role', 'medium', 'unknown']
+  const statuses = ['available', 'available', 'protocol', 'role', 'efforts', 'unknown']
   const checks = routes.map((provider, i) => ({ provider, model: id, status: statuses[i] }))
   const read = target => candidates(catalog, checks, target)
   const rows = read(local)
-  assert.deepEqual(copy(rows.map(r => r.status)), ['active', 'available', 'protocol', 'role', 'medium', 'unknown'])
+  assert.deepEqual(copy(rows.map(r => r.status)), ['active', 'available', 'protocol', 'role', 'efforts', 'unknown'])
   assert.equal(read({})[1].status, 'unknown')
   assert.equal(read({ ...local, legacyProvider: 'other', legacyModel: id + '-fast' }).some(r => r.provider === 'other'), false)
   assert.equal(candidates(catalog, [], local).length, 0)
   assert.equal(candidates(catalog, [{ ...checks[0], model: id + '-fast' }], local).length, 0)
+})
+
+test('the settings page accepts fixed efforts without medium and skips empty models', () => {
+  const group = { id: 'main', models: [] }
+  const read = (...efforts) => {
+    group.models = [model(id, ...efforts)]
+    return candidates({ groups: [group] }, [{ ...local, status: 'available' }], {})[0].status
+  }
+  assert.equal(read('low', 'high', 'persistent'), 'active')
+  assert.equal(read('high'), 'unknown')
+  assert.equal(read('persistent'), 'efforts')
+  assert.equal(read(), 'efforts')
 })
 
 function picker(value, effect = () => {}) {
@@ -157,7 +169,7 @@ test('one save fences the revision, preserves the legacy model and never rewrite
     remote: { models: { catalog: async () => ({ ok: true, value: catalog }) } },
   }, async () => [spec])
   assert.equal((await clock.list(local)).rows[0].status, 'available')
-  spec.status = 'medium'
+  spec.status = 'efforts'
   assert.equal(await clock.save(next, { value: local, revision: 7 }), false)
   spec.status = 'available'
   catalog.groups[0].models = []

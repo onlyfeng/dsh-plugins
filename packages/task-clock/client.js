@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
       title: 'Astra 持续模式', refresh: '重新检测', loading: '正在读取可用模型…',
       provider: '提供方', model: '模型', auto: '自动 · 所有兼容的提供方和模型',
       fixed: '只为所选模型添加 Persistent 档。其他模型的普通档位不受影响。',
-      hint: '在会话中选择下列模型和 Persistent 档即可使用。不会更改默认模型。',
+      hint: '选择下列模型后，使用 /persistent 切换当前会话，或直接选择 Persistent 档。',
       limit: '每轮任务时限', rolling: '自动续期（默认）', minutes: ' 分钟', hours: ' 小时',
       durationHint: '仅对新任务生效。固定时限从首次进入 Persistent 开始，等待和恢复均计时。到期停止后续调度，已运行的操作可能稍后返回。',
       save: '保存选择', saving: '正在保存…', saved: '已保存', reset: '撤销更改',
@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
       inactive: 'Astra 持续模式已关闭。', enable: '启用自动检测',
       incomplete: '指定的提供方或模型为空。请恢复自动检测后重新选择。', restore: '恢复自动检测',
       active: '已注册', available: '可选择', protocol: '需要 Responses 协议', role: '需要 developer 消息',
-      medium: '需要 medium → medium 映射', unknown: '未通过本机检查',
+      efforts: '需要兼容的普通推理档位', unknown: '未通过本机检查',
       scope: '本机检查只读取模型目录和配置。网关还需接受 disabled 档和工具调用。',
       pending: '配置已变化，请撤销更改后重新选择。', partial: '部分提供方未能加载，请检查模型设置。',
     }
@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
       title: 'Astra Persistent', refresh: 'Check again', loading: 'Reading available models…',
       provider: 'Provider', model: 'Model', auto: 'Automatic · All compatible providers and models',
       fixed: 'Offer Persistent only for the selected model. Fixed efforts remain available.',
-      hint: 'Choose a listed model and Persistent in your conversation. Your default model stays unchanged.',
+      hint: 'Choose a listed model, then use /persistent in this conversation or select the Persistent effort.',
       limit: 'Time limit per task', rolling: 'Auto-renew (default)', minutes: ' min', hours: ' h',
       durationHint: 'Applies to new tasks. A fixed limit starts on first entering Persistent and includes waits and recovery. Scheduling stops at the limit. Work in progress may finish later.',
       save: 'Save selection', saving: 'Saving…', saved: 'Saved', reset: 'Discard changes',
@@ -41,7 +41,7 @@ window.__ModuleLoader__.load({
       inactive: 'Astra Persistent is off.', enable: 'Enable automatic detection',
       incomplete: 'The saved provider or model is missing. Restore automatic detection to select again.', restore: 'Restore automatic detection',
       active: 'Registered', available: 'Available', protocol: 'Requires Responses', role: 'Requires developer messages',
-      medium: 'Requires medium → medium', unknown: 'Local check failed',
+      efforts: 'Requires a compatible fixed effort', unknown: 'Local check failed',
       scope: 'Checks use local model metadata. The gateway must also accept disabled effort and tool calls.',
       pending: 'Settings changed. Discard your edits and select again.', partial: 'Some providers could not load. Check your model settings.',
     }
@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
           if (!status) continue
           const has = id => model.reasoning?.efforts?.some(level => level.id === id)
           if (status === 'available') {
-            if (!has('medium')) status = 'medium'
+            if (!['low', 'medium', 'high', 'xhigh', 'max'].some(has)) status = 'efforts'
             else if (has('persistent')) status = 'active'
             else if (current(value) !== 'local' || (group.id === value.provider && model.id === value.model)) status = 'unknown'
           }

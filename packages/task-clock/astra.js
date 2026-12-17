@@ -1,6 +1,6 @@
 import { createClock, createTools, expired, limitReached } from './clock.js'
-import { intercept, isAstra, selected, targeted } from './astra-adapter.js'
-import { admitRecovery, markLimit, recoveryCommand } from './recovery.js'
+import { intercept, isAstra, persistent, selected, targeted } from './astra-adapter.js'
+import { admitRecovery, idle, markLimit, recoveryCommand } from './recovery.js'
 
 function primary(agent) {
   const header = agent?.session?.header
@@ -9,6 +9,42 @@ function primary(agent) {
 }
 
 const visible = (request, name) => request.tools?.some(tool => tool.name === name && !tool.deferLoading)
+
+// Model selection belongs to DSH. Only the return effort is ephemeral.
+const routeKey = ({ provider, model }) => JSON.stringify([provider, model])
+
+function toggleCommand(config, runtime, previous) {
+  return {
+    name: persistent,
+    description: '仅在当前会话切换 Astra 持续模式，再次执行恢复普通档',
+    handler({ agent, rawInput, signal }) {
+      if (rawInput.trim()) return { kind: 'error', text: '使用 /persistent，无需参数。' }
+      if (!primary(agent)) return { kind: 'error', text: '只支持主会话。' }
+      if (!idle(agent)) return { kind: 'error', text: '会话有进行中或排队的任务。' }
+      signal.throwIfAborted()
+      const selection = agent.model.current()
+      const choices = selection && runtime.choices(selection)
+      if (!choices || selection.provider === config.legacyProvider) {
+        return { kind: 'error', text: '请先选择已注册 Persistent 档的 Astra 模型。' }
+      }
+      const { provider, model, reasoningEffort } = selection
+      const key = routeKey(selection)
+      const saved = previous.get(agent.session) ?? new Map()
+      if (reasoningEffort !== persistent) {
+        agent.model.select({ provider, model, reasoningEffort: persistent })
+        saved.set(key, reasoningEffort)
+        previous.set(agent.session, saved)
+        return { kind: 'success', text: '当前会话已开启 Persistent。再次执行 /persistent 可恢复普通档。' }
+      }
+      const last = saved.get(key)
+      const restore = saved.has(key) && (last === undefined || choices.offered.includes(last))
+        ? last : choices.preferred
+      agent.model.select(restore === undefined ? { provider, model } : { provider, model, reasoningEffort: restore })
+      saved.delete(key)
+      return { kind: 'success', text: '当前会话已切回 ' + (restore ?? '模型默认档') + '。' }
+    },
+  }
+}
 
 function instructions(request, [read, sleep]) {
   return [
@@ -49,6 +85,7 @@ export function applyAstra(ctx, config) {
   // also match a concurrent title, compaction or side request.
   const steps = new Map()
   const pending = new WeakMap()
+  const previous = new WeakMap()
   // DSH keeps the same signal across steps, steers and model changes.
   // Only the rolling clock is route-specific.
   const limits = new WeakMap()
@@ -97,6 +134,9 @@ export function applyAstra(ctx, config) {
     return decision
   })
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'model/selection' && event.data.reasoningEffort !== persistent) {
+      previous.get(session)?.delete(routeKey(event.data))
+    }
     if (!['step/start', 'turn/end', 'llm/retry', 'llm/retry-started'].includes(event.type)) return
     const step = steps.get(session.id)
     if (step?.agent.session !== session || step.turn !== event.data.turn) return
@@ -129,7 +169,8 @@ export function applyAstra(ctx, config) {
   const runtime = {
     live: true,
     views: new WeakMap(),
-    supports: () => false,
+    choices: () => undefined,
+    supports(selection) { return !!this.choices(selection) },
     prune() {
       for (const step of steps.values()) {
         if (step.active && (!selected(config, step.modelSelection) || !runtime.supports(step.modelSelection))) {
@@ -143,23 +184,29 @@ export function applyAstra(ctx, config) {
       if (!warned) ctx.logger.warn('The pi-ai adapter is incompatible with local Astra Persistent.')
       warned = true
     },
-    plan(request, available) {
+    plan(request, efforts) {
       const step = steps.get(request.sessionId)
       const local = selected(config, request)
       const admitted = step && step.route === request.provider && step.model === request.model && step.signal === request.signal &&
         !step.signal.aborted && request.purpose === undefined
-      if (admitted && step.restored !== undefined && (!available || !local || !runtime.supports(request))) {
+      if (admitted && step.restored !== undefined && (!efforts || !local || !runtime.supports(request))) {
         throw new Error('Astra Persistent route changed during recovery. Check the selected model and effort.')
       }
-      if (!available) return { request }
+      if (!efforts) return { request }
       if (!admitted || !step.root) {
-        if (local && !admitted && request.purpose === undefined) {
+        // The TUI sends /btw and /recap as tool-free, untagged side calls
+        // with the parent's last effort and a separate cancellation signal.
+        const last = request.messages.at(-1)
+        const source = !admitted && request.purpose === undefined && !request.tools?.length &&
+          last?.role === 'user' && last.source?.kind
+        const side = source === 'dsh-tui-btw' || (admitted && step.agent.session.header.origin === 'side')
+        if (local && !admitted && request.purpose === undefined && !side && source !== 'dsh-tui-recap') {
           throw new Error('Astra Persistent requires an active DSH conversation turn')
         }
         const filtered = request.tools?.filter(tool => !tools.some(t => t.name === tool.name))
         return { request: {
           ...request,
-          ...(local ? { reasoningEffort: 'medium' } : {}),
+          ...(local ? { reasoningEffort: side ? efforts.preferred : efforts.base } : {}),
           ...(filtered ? { tools: filtered } : {}),
         } }
       }
@@ -181,6 +228,12 @@ export function applyAstra(ctx, config) {
   })
   ctx.inject(['commands', 'agents'], child => {
     child.commands.register(recoveryCommand(config, primary, agent => find(agent)?.time, pending, enabled, child.agents))
+    try {
+      child.commands.register(toggleCommand(config, runtime, previous))
+    } catch (error) {
+      if (!error.message.includes('command "persistent" is already registered')) throw error
+      ctx.logger.warn('Another plugin owns /persistent. Choose Persistent in the effort picker.')
+    }
   })
   intercept(ctx, config, runtime)
   ctx.effect(() => () => {

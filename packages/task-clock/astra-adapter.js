@@ -3,13 +3,31 @@
 export const persistent = 'persistent'
 export const isAstra = id => /^(?:openai\/)?gpt-6\.3-astra(?:-fast)?$/.test(id)
 
+// Pick only fixed levels with their ordinary wire meaning. The private
+// Persistent view borrows one such level without editing the shared catalog.
+function fixedEfforts(profile, entry) {
+  const map = entry.thinkingLevelMap
+  if (!map || (map.medium != null && map.medium !== 'medium')) return
+  const fixed = ['low', 'medium', 'high', 'xhigh', 'max'].filter(id => map[id] === id)
+  if (!fixed.length) return
+  const base = fixed.includes('medium') ? 'medium' : fixed[0]
+  const preferred = fixed.includes(profile.reasoning) ? profile.reasoning : base
+  // Explicit choices (including off) can be wider than the safe defaults.
+  // pi-ai uses null for a missing tier and requires explicit xhigh/max.
+  const offered = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].filter(id =>
+    map[id] !== null && map[id] !== 'disabled' && (map[id] !== undefined || !['xhigh', 'max'].includes(id)))
+  return { base, preferred, offered }
+}
+
 // Read the resolved model so catalog defaults and model overrides have
 // exactly the same meaning in the picker and at dispatch.
 export function compatibility(profile, entry, legacy = false) {
   if (entry?.api !== 'openai-responses' || (profile.api && profile.api !== entry.api)) return 'protocol'
   if (entry.compat?.supportsDeveloperRole === false) return 'role'
-  if (!entry.reasoning || entry.thinkingLevelMap?.medium !== (legacy ? 'disabled' : 'medium') ||
-      (legacy && profile.reasoning !== 'medium')) return 'medium'
+  if (!entry.reasoning) return 'efforts'
+  if (legacy) return entry.thinkingLevelMap?.medium === 'disabled' && profile.reasoning === 'medium'
+    ? 'available' : 'efforts'
+  if (!fixedEfforts(profile, entry)) return 'efforts'
   return 'available'
 }
 
@@ -27,9 +45,9 @@ export function selected(config, value) {
     : value.reasoningEffort === persistent
 }
 
-function withChoice(info, config) {
+function withChoice(info, config, base) {
   const reasoning = info.reasoning
-  if (!reasoning?.efforts?.some(level => level.id === 'medium') ||
+  if (!reasoning?.efforts?.some(level => level.id === base) ||
       reasoning.efforts.some(level => level.id === persistent)) return info
   return {
     ...info,
@@ -37,7 +55,7 @@ function withChoice(info, config) {
       ...reasoning,
       // Keep the 0.2 manual route's fallback. Discovery must leave an
       // omitted effort omitted on otherwise untouched conversations.
-      ...(config.astraClock === 'local' && !config.useModelDefault && reasoning.defaultEffort == null
+      ...(base === 'medium' && config.astraClock === 'local' && !config.useModelDefault && reasoning.defaultEffort == null
         ? { defaultEffort: 'medium' } : {}),
       efforts: [...reasoning.efforts, { id: persistent, name: 'Persistent' }],
     },
@@ -55,14 +73,14 @@ async function* explainRejection(stream) {
   }
 }
 
-// pi-ai's protocol has a fixed set of levels. Only the local view maps medium
+// pi-ai's protocol has a fixed set of levels. Only the local view maps a level
 // to disabled. A mid-conversation developer message must stay at the tail.
-function view(base, profile, model, wire) {
+function view(base, profile, model, level, wire) {
   const target = {
     ...model,
-    thinkingLevelMap: { ...model.thinkingLevelMap, medium: wire },
+    thinkingLevelMap: { ...model.thinkingLevelMap, [level]: wire },
     // A catalog model may otherwise move the effort to configuration_update
-    // and send medium at the top level. Keep ordinary calls untouched.
+    // and send a fixed effort at the top level. Keep ordinary calls untouched.
     ...(wire === 'disabled' ? { compat: {
       ...model.compat, supportsMidConvoSystemMessages: true, supportsMidConvoEffort: false,
     } } : {}),
@@ -91,28 +109,27 @@ export function decorate(base, config, runtime) {
     if (previous?.legacy === legacy) return previous
     const entry = profile?.piProvider?.getModels?.().find(item => item.id === model)
     if (compatibility(profile, entry, legacy) !== 'available') return
+    const efforts = legacy ? { base: 'medium', preferred: 'medium' } : fixedEfforts(profile, entry)
     const pair = {
-      legacy,
-      plain: legacy ? view(base, profile, entry, 'medium') : base,
-      local: view(base, profile, entry, 'disabled'),
+      legacy, efforts,
+      plain: legacy ? view(base, profile, entry, 'medium', 'medium') : base,
+      local: view(base, profile, entry, efforts.base, 'disabled'),
     }
     const models = cached ?? new Map()
     models.set(model, pair)
     views.set(profile, models)
     return pair
   }
-  const supports = selection => !!lookup(selection.provider, selection.model)
-
-  function dispatch(plain, local, request) {
+  function dispatch(plain, local, efforts, request) {
     // A saved scope change must never send a stale local effort to pi-ai.
     if (request.reasoningEffort === persistent && isAstra(request.model) &&
         (!local || !runtime.live || !selected(config, request))) {
       throw new Error('Astra Persistent selection changed. Select an available effort and retry.')
     }
     if (!local && !isAstra(request.model)) return plain.stream(request)
-    const planned = runtime.plan(request, !!local)
+    const planned = runtime.plan(request, efforts)
     if (!planned.persistent) return plain.stream(planned.request)
-    return explainRejection(local.stream({ ...planned.request, reasoningEffort: 'medium' }))
+    return explainRejection(local.stream({ ...planned.request, reasoningEffort: efforts.base }))
   }
 
   const proxy = new Proxy(base, {
@@ -120,13 +137,13 @@ export function decorate(base, config, runtime) {
       if (key === 'resolveModel') return async (provider, model, signal) => {
         const pair = lookup(provider, model)
         const info = await adapter.resolveModel(provider, model, signal)
-        return pair && !pair.legacy ? withChoice(info, config) : info
+        return pair && !pair.legacy ? withChoice(info, config, pair.efforts.base) : info
       }
       if (key === 'prepareCall') return async (provider, model, signal) => {
         const pair = lookup(provider, model)
         if (!pair) {
           const plain = await adapter.prepareCall(provider, model, signal)
-          return isAstra(model) ? { ...plain, stream: request => dispatch(plain, undefined, request) } : plain
+          return isAstra(model) ? { ...plain, stream: request => dispatch(plain, undefined, undefined, request) } : plain
         }
         // Capture both calls before awaiting either one. A settings reload must
         // not change the endpoint or wire mapping of an already prepared call.
@@ -136,19 +153,19 @@ export function decorate(base, config, runtime) {
         ])
         return {
           ...plain,
-          model: pair.legacy ? plain.model : withChoice(plain.model, config),
-          stream: request => dispatch(plain, local, request),
+          model: pair.legacy ? plain.model : withChoice(plain.model, config, pair.efforts.base),
+          stream: request => dispatch(plain, local, pair.efforts, request),
         }
       }
       if (key === 'stream') return request => {
         const pair = lookup(request.provider, request.model)
-        return dispatch(pair?.plain ?? adapter, pair?.local, request)
+        return dispatch(pair?.plain ?? adapter, pair?.local, pair?.efforts, request)
       }
       const value = Reflect.get(adapter, key, adapter)
       return typeof value === 'function' ? value.bind(adapter) : value
     },
   })
-  runtime.views.set(proxy, supports)
+  runtime.views.set(proxy, selection => lookup(selection.provider, selection.model)?.efforts)
   return proxy
 }
 
@@ -173,11 +190,11 @@ export function intercept(ctx, config, runtime) {
     if (!(registry instanceof Map)) return runtime.warn()
     const originals = new WeakMap()
     const proxies = new WeakMap()
-    const supports = selection => {
+    const choices = selection => {
       const view = registry.get(selection.provider)?.adapter
-      return runtime.views.get(view)?.(selection) ?? false
+      return runtime.views.get(view)?.(selection)
     }
-    runtime.supports = supports
+    runtime.choices = choices
     function checks() {
       const rows = []
       for (const [provider, row] of registry) {
@@ -223,8 +240,8 @@ export function intercept(ctx, config, runtime) {
       released = true
       if (notify === refresh) notify = undefined
       if (inspect === checks) inspect = undefined
-      if (runtime.supports === supports) {
-        runtime.supports = () => false
+      if (runtime.choices === choices) {
+        runtime.choices = () => undefined
         runtime.prune()
       }
       for (const row of registry.values()) {

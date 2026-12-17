@@ -112,7 +112,7 @@ async function settingsCheck(ctx) {
   assert.deepEqual(await modes(), [true, false, false, false, false])
 }
 
-async function verify(ctx, { sessionId, recover, limits, exerciseSettings }) {
+async function verify(ctx, { sessionId, recover, limits, toggle, exerciseSettings }) {
   // Some rc.2 installs predate Astra in pi-ai's built-in model list.
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
@@ -156,6 +156,33 @@ async function verify(ctx, { sessionId, recover, limits, exerciseSettings }) {
       await idle
       assert.equal((await command(agent, '/astra recover')).kind, 'error')
       assertFreshHeader(await run(ctx, agent, 'independent'))
+      if (toggle) {
+        assert.equal((await command(agent, '/persistent')).kind, 'success')
+        assert.equal(agent.model.current().reasoningEffort, 'medium')
+        const settings = ctx.get('settings')
+        await settings.update('task-clock', { astraClock: 'auto' },
+          settings.describe().find(item => item.ns === 'task-clock').revision)
+        const partial = { provider: 'partial', model: route.model }
+        const info = await ctx.llm.resolveModelInfo(partial.provider, partial.model)
+        assert.deepEqual(info.reasoning.efforts.map(level => level.id), ['low', 'high', 'persistent'])
+        const other = await create(randomUUID(), { ...partial, reasoningEffort: 'low' })
+        try {
+          const parent = other.agent
+          assert.equal((await command(parent, '/persistent')).kind, 'success')
+          assertFreshHeader(await run(ctx, parent, 'partial catalog'))
+          const side = await create(randomUUID(), parent.model.current(), { origin: 'side', parentSession: parent.session.id })
+          try {
+            assert.equal((await command(side.agent, '/persistent')).kind, 'error')
+            await run(ctx, side.agent, 'ordinary side request')
+            side.agent.model.select({ ...partial, reasoningEffort: 'low' })
+            await run(ctx, side.agent, 'explicit side effort')
+          } finally { await side.dispose() }
+          assert.equal((await command(parent, '/persistent')).kind, 'success')
+          assert.equal(parent.model.current().reasoningEffort, 'low')
+          await run(ctx, parent, 'restored fixed effort')
+          assert.equal(agent.model.current().reasoningEffort, 'medium')
+        } finally { await other.dispose() }
+      }
     } finally { await handle.dispose() }
     return
   }
