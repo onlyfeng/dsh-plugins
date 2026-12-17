@@ -19,6 +19,7 @@ const source = process.argv[3] ? resolve(process.argv[3]) : fileURLToPath(new UR
 const clock = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'))
 assert.equal(clock.name, '@onlyfeng/dsh-task-clock')
 const limits = semver.gte(clock.version, '0.4.0')
+const toggle = semver.gte(clock.version, '0.5.0')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
 const sandbox = profileSandbox('probe')
@@ -76,13 +77,14 @@ async function launch(recover) {
       openai: { apiKeyEnv: endpoint.apiKeyEnv, baseURL: endpoint.baseURL, headers: { 'x-astra-fixture': 'inherited' } },
       example: { ...endpoint, models: [entry, { ...entry, id: 'other' }, { ...entry, id: model + '-fast' }] },
       second: { ...endpoint, models: [entry] },
+      partial: { ...endpoint, reasoning: 'high', models: [{ ...entry, reasoningEfforts: { low: 'low', high: 'high' } }] },
       incompatible: { ...endpoint, api: 'openai-completions', models: [entry] },
       legacy: { ...endpoint, models: [{ ...entry, reasoningEfforts: { medium: 'disabled' } }], reasoning: 'medium' },
     } } },
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy' } }
       : { id: 'task-clock', disabled: false },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
@@ -132,7 +134,7 @@ try {
     assert.equal(ordinary.reasoning.effort, 'medium')
   }
   const expected = ['disabled', 'disabled', 'disabled', ...levels, 'medium', 'medium', 'disabled', 'medium', 'medium',
-    ...Array(limits ? 16 : 14).fill('disabled')]
+    ...Array(limits ? 16 : 14).fill('disabled'), ...(toggle ? ['disabled', 'high', 'low', 'low'] : [])]
   assert.deepEqual(requests.map(r => r.body.reasoning?.effort), expected)
   const deadlines = requests.map(({ path, body, credential, routeHeader }, i) => {
     assert.equal(path, '/v1/responses')
@@ -164,8 +166,9 @@ try {
   assert.notEqual(deadlines[14], deadlines[15])
   assert.equal(new Set(deadlines.slice(20, 23)).size, 1)
   assert.notEqual(deadlines[22], deadlines[23])
-  assert.equal(deadlines.at(-3), deadlines.at(-2))
-  assert.notEqual(deadlines.at(-1), deadlines.at(-2))
+  const recovery = toggle ? deadlines.slice(0, -4) : deadlines
+  assert.equal(recovery.at(-3), recovery.at(-2))
+  assert.notEqual(recovery.at(-1), recovery.at(-2))
   console.log('Astra verified with DSH ' + version + ' across two processes and ' + (requests.length + inherited.length) + ' local Responses requests.')
 } finally {
   server.closeAllConnections()

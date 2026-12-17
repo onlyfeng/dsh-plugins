@@ -130,7 +130,7 @@ export async function interrupted(session, config) {
     ...(expiresAt === undefined ? {} : { expiresAt }) }
 }
 
-const idle = agent => agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
+export const idle = agent => agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
 const limitText = time => time.expiresAt === undefined ? '' : '，固定上限为 ' + new Date(time.expiresAt).toISOString()
 
 export function recoveryCommand(config, primary, current, pending, enabled, agents) {
