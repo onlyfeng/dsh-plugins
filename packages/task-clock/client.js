@@ -87,8 +87,8 @@ window.__ModuleLoader__.load({
       return ops
     }
 
-    async function readChecks() {
-      const result = await window.fetch('api/onlyfeng.task-clock.models', { cache: 'no-store', mode: 'same-origin' })
+    async function readChecks(signal) {
+      const result = await window.fetch('api/onlyfeng.task-clock.models', { cache: 'no-store', mode: 'same-origin', signal })
       if (!result.ok) throw new Error('catalog')
       return result.json()
     }
@@ -96,7 +96,11 @@ window.__ModuleLoader__.load({
     function connect(ctx, inspect = readChecks) {
       const form = ctx.configForms.get('task-clock')
       async function list(value) {
-        const [catalog, checks] = await Promise.all([ctx.remote.models.catalog(), inspect()])
+        const signal = AbortSignal.timeout(15_000)
+        const [catalog, checks] = await Promise.race([
+          Promise.all([ctx.remote.models.catalog(), inspect(signal)]),
+          new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
+        ])
         if (!catalog.ok) throw new Error('catalog')
         return {
           rows: candidates(catalog.value, checks, value),

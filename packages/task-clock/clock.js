@@ -71,6 +71,15 @@ export function createClock(now = Date.now) {
     if (!Number.isInteger(duration) || duration < 1 || duration > maxSleepMs) {
       throw new RangeError('duration_ms must be an integer from 1 to ' + maxSleepMs)
     }
+    const report = (reason, at, elapsed_ms = 0) => JSON.stringify({
+      reason, elapsed_ms, current: new Date(at).toISOString(), deadline: turn.deadline,
+    })
+    // A tool can reach execution just after the host checked its guard.
+    if (astra && turn.expiresAt !== undefined) {
+      signal.throwIfAborted()
+      const at = now()
+      if (limitReached(turn.expiresAt, at)) return report('deadline', at)
+    }
     // A follow-up stays queued for the entire turn. Remember delivered wakes
     // by message id even when DSH rebuilds its inbox projection.
     const queued = () => agent.inbox?.nextTurn ?? []
@@ -92,21 +101,20 @@ export function createClock(now = Date.now) {
     }
     const elapsed_ms = Math.round(performance.now() - start)
     const end = now()
-    const time = new Date(end).toISOString()
-    if (input.signal.aborted && turn.input === input) {
-      turn.notified = new Set(queued().map(key))
-      turn.input = new AbortController()
-    }
     if (astra) {
       signal.throwIfAborted()
       turn.signal.throwIfAborted()
       if (active.get(agent) !== turn) throw new Error('Task clock is inactive')
-      const reason = wake.aborted ? 'input' : limitReached(turn.expiresAt, end) ? 'deadline' : 'elapsed'
-      return JSON.stringify({ reason, elapsed_ms, current: time, deadline: turn.deadline })
+      if (limitReached(turn.expiresAt, end)) return report('deadline', end, elapsed_ms)
     }
+    if (input.signal.aborted && turn.input === input) {
+      turn.notified = new Set(queued().map(key))
+      turn.input = new AbortController()
+    }
+    if (astra) return report(wake.aborted ? 'input' : 'elapsed', end, elapsed_ms)
     return JSON.stringify({
       status: wake.aborted ? 'interrupted' : 'completed',
-      elapsed_ms, current_time: time,
+      elapsed_ms, current_time: new Date(end).toISOString(),
     })
   }
 

@@ -7,7 +7,7 @@ const root = new URL('../', import.meta.url)
 const manifest = JSON.parse(readFileSync(new URL('package.json', root)))
 let module
 const loader = { load(record) { module = record } }
-runInNewContext(readFileSync(new URL('client.js', root), 'utf8'), { window: { __ModuleLoader__: loader } })
+runInNewContext(readFileSync(new URL('client.js', root), 'utf8'), { window: { __ModuleLoader__: loader }, AbortSignal })
 const client = module.factory(id => { assert.equal(id, 'react'); return {} })
 const { candidates, operations, connect, zh, en } = client.__internals
 const id = 'gpt-6.3-astra'
@@ -116,6 +116,25 @@ test('incomplete local settings can be repaired without any catalog request', as
     assert.equal(repair().disabled, false)
     await repair().onClick()
     assert.deepEqual(copy(writes), [[[{ op: 'set', path: ['astraClock'], value: 'auto' }], 9]])
+  }
+})
+
+test('a hung catalog or local inspection times out without saving an unchecked model', async t => {
+  const timeout = t.mock.method(AbortSignal, 'timeout')
+  for (const stalled of ['catalog', 'inspection']) {
+    const controller = new AbortController()
+    timeout.mock.mockImplementation(ms => { assert.equal(ms, 15_000); return controller.signal })
+    const stuck = new Promise(() => {})
+    const clock = connect({
+      configForms: { get: () => ({ mutate: () => assert.fail('unchecked selection') }) },
+      remote: { models: { catalog: async () => stalled === 'catalog' ? stuck : { ok: true, value: { groups: [] } } } },
+    }, async signal => {
+      assert.equal(signal, controller.signal)
+      return stalled === 'inspection' ? stuck : []
+    })
+    const saving = clock.save({ ...local, provider: 'next' }, { value: local, revision: 1 })
+    controller.abort(new Error('timeout'))
+    await assert.rejects(saving, /timeout/)
   }
 })
 

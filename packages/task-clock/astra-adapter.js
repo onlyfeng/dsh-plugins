@@ -57,6 +57,16 @@ function withChoice(info, config, base) {
   }
 }
 
+function rejectsDisabled(failure) {
+  if (typeof failure.message !== 'string') return false
+  if (failure.status !== 400 && !(failure.status == null && /^API error \(400\):/i.test(failure.message))) return false
+  // pi-ai may retain the JSON-escaped quotes around the field and value.
+  const text = failure.message.replaceAll('\\"', '"')
+  return /\bunsupported reasoning[. ]effort\s*:?\s*["']?disabled\b/i.test(text) ||
+    /\binvalid value for\s+["']?reasoning[. ]effort["']?\s*:\s*["']?disabled\b/i.test(text) ||
+    /\bdisabled\b["']?\s+is not supported for\s+["']?reasoning[. ]effort\b/i.test(text)
+}
+
 async function* persistentStream(stream) {
   for await (const chunk of stream) {
     const reason = chunk.type === 'finish' && chunk.reason
@@ -64,9 +74,9 @@ async function* persistentStream(stream) {
     // Responses can report a gateway limit inside a successful HTTP stream.
     // Leave scheduling, retry limits and cancellation to DSH's provider policy.
     if (failure?.code === 'PI_AI_ERROR' && failure.status === undefined &&
-        /^(?:Error Code )?gateway_concurrency_limit:/i.test(failure.message)) {
+        /^(?:Error Code (?:undefined:\s*)?|unknown:\s*)?gateway_concurrency_limit(?:\s*:|$)/i.test(failure.message)) {
       yield { ...chunk, reason: { ...reason, failure: { ...failure, code: 'RATE_LIMIT' } } }
-    } else if (failure?.status === 400 && /\bunsupported reasoning effort\s*:?\s*["']?disabled\b/i.test(failure.message)) {
+    } else if (failure && rejectsDisabled(failure)) {
       const message = failure.message + '\nAstra Persistent requires a Responses route that accepts reasoning.effort="disabled". Check the route or select a fixed effort.'
       yield { ...chunk, reason: { ...reason, failure: { ...failure, message } } }
     } else yield chunk

@@ -385,6 +385,8 @@ test('only active steps admit queued recovery notices after a model reconfigurat
     const { hooks, agent, raw, adapter, routes } = host()
     const subject = agent('recover', legacy)
     const header = { config: legacy }
+    subject.session.seq = 5
+    subject.session.inheritedEventCount = 0
     subject.session.readEvents = async () => [
       { type: 'turn/start', data: { turn: 1 } }, { type: 'step/start', time: 10 },
       { type: 'user/message', data: { source: { kind: 'user' } } }, { type: 'request/header', data: { header } },
@@ -584,6 +586,9 @@ test('simultaneous turns, children, side conversations and auxiliary requests do
   assert.notEqual(tail(one), tail(two))
   assert.match(one.request.system, /clock_curr_time/)
   assert.match(one.request.system, /clock_sleep/)
+  assert.match(one.request.system, /keep going/)
+  assert.match(one.request.system, /stopping condition and next check/)
+  assert.match(one.request.system, /verified progress, the blocker and remaining work/)
   assert.doesNotMatch(tail(one), /clock_curr_time|clock_sleep/)
   assert.equal(one.request.system, two.request.system)
   assert.doesNotMatch(one.request.system, /ask_user_question/)
@@ -667,6 +672,7 @@ test('limits survive settings edits, switches and steers and guard dispatch, ret
   assert.equal(first.messages[0].content, input.content)
   const deadline = new Date(start + 1000).toISOString()
   assert.ok(tail(await call(adapter, first)).includes(deadline))
+  assert.match(tail(await call(adapter, first)), /cannot renew/)
   Object.assign(raw, Config({ ...config, astraMaxDurationMs: day }))
   hooks['loader/volatile-update']()
   t.mock.timers.tick(500)
@@ -737,17 +743,41 @@ test('a pruned in-flight step still guards late tools while an ordinary step rem
   hooks.dispose()
 })
 
-test('an expired clock returns deadline promptly, with input and explicit cancellation taking precedence', async () => {
-  const clock = createClock(() => 1000)
-  const agent = {}, ctrl = new AbortController()
-  clock.prepare(agent, ctrl.signal, 0, undefined, 1000)
+test('expiry wins over queued input without acknowledging it, but cancellation still throws', async () => {
+  let now = 1000
+  const clock = createClock(() => now)
+  const agent = { inbox: { nextTurn: [{ id: 'later' }] } }, ctrl = new AbortController()
+  const turn = clock.prepare(agent, ctrl.signal, 0, undefined, 1000)
   const wait = async () => JSON.parse(await clock.sleep(agent, half, signal, true))
-  assert.equal((await wait()).reason, 'deadline')
+  const stopped = await wait()
+  assert.equal(stopped.reason, 'deadline')
+  assert.equal(stopped.elapsed_ms, 0)
+  assert.equal(turn.input.signal.aborted, false)
+  assert.equal(turn.notified.size, 0)
   clock.interrupt(agent)
-  assert.equal((await wait()).reason, 'input')
+  assert.equal((await wait()).reason, 'deadline')
+  assert.equal(turn.notified.size, 0)
   const cancelled = new AbortController()
   cancelled.abort()
   await assert.rejects(clock.sleep(agent, half, cancelled.signal, true), { name: 'AbortError' })
+  now = 900
+  assert.equal((await wait()).reason, 'input')
+  assert.ok(turn.notified.has('later'))
+  clock.dispose()
+})
+
+test('an input wake at the fixed limit reports expiry and leaves follow-up delivery to DSH', async () => {
+  let at = 0
+  const clock = createClock(() => at)
+  const agent = { inbox: { nextTurn: [] } }
+  const turn = clock.prepare(agent, signal, 0, undefined, 10_000)
+  const result = clock.sleep(agent, half, signal, true)
+  at = 10_000
+  agent.inbox.nextTurn.push({ id: 'follow-up' })
+  clock.interrupt(agent)
+  assert.equal(JSON.parse(await result).reason, 'deadline')
+  assert.equal(turn.notified.size, 0)
+  assert.deepEqual(agent.inbox.nextTurn, [{ id: 'follow-up' }])
   clock.dispose()
 })
 
@@ -807,8 +837,14 @@ test('only a Persistent stream with the gateway concurrency code delegates to th
     const error = Object.freeze({ ...failure, message: prefix + message })
     assert.deepEqual(await finish(request, error), { ...error, code: 'RATE_LIMIT' })
   }
+  for (const text of ['gateway_concurrency_limit', 'Error Code undefined: gateway_concurrency_limit', 'unknown: ' + message]) {
+    const error = { ...failure, message: text }
+    assert.deepEqual(await finish(request, error), { ...error, code: 'RATE_LIMIT' })
+  }
   for (const other of [
     { ...failure, message: 'invalid_model: ' + message },
+    { ...failure, message: 'gateway_concurrency_limit_unrelated: rejected' },
+    { ...failure, message: 'Error Code insufficient_quota: ' + message },
     { ...failure, message: 'Concurrency limit exceeded' },
     { ...failure, code: 'QUOTA_EXCEEDED' },
     { ...failure, status: 403 },
@@ -822,6 +858,14 @@ test('only an explicit disabled-effort 400 gets a hint, with original details an
   const { hooks, adapter, agent, step } = host()
   const req = await step(agent('reject'))
   for (const [status, message, hint] of [[400, 'Unsupported reasoning effort: "disabled"', true],
+    [400, 'Invalid value for "reasoning.effort": "disabled"', true],
+    [400, '"disabled" is not supported for "reasoning.effort"', true],
+    [400, 'example API error (400): ' + JSON.stringify({ message: 'Unsupported reasoning effort: "disabled"' }), true],
+    [undefined, 'API error (400): Invalid value for reasoning.effort: disabled', true],
+    [undefined, 'Unsupported reasoning effort: disabled', false],
+    [403, 'API error (400): Unsupported reasoning effort: disabled', false],
+    [400, 'Invalid value for reasoning.effort: high', false],
+    [400, 'Invalid value for "tool_choice": "disabled"', false],
     [429, 'unsupported reasoning effort disabled', false], [400, 'Invalid input', false]]) {
     const failure = { status, code: 'INVALID_REQUEST', message }
     const events = await Array.fromAsync(adapter.stream({ ...req, failure }))

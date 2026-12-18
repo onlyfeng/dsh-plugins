@@ -49,35 +49,50 @@ function matchesNotice(config, notice, route) {
     selected(config, route))
 }
 
-// 0.2 notices lack a model id. Look only inside the interrupted turn they
-// reference, since the picker may have changed several times since then.
-function previousModel(events, start, notice, config) {
-  let closed = false, header
-  for (let i = start - 1; i >= 0; i--) {
-    const event = events[i]
-    if (event.type === 'turn/end') {
-      if (closed || event.data.turn !== notice.turn || event.data.reason.kind !== 'interrupted') return
-      closed = true
-    } else if (event.type === 'turn/start') {
-      if (closed && event.data.turn === notice.turn && matchesNotice(config, notice, header)) {
-        return header.model
+// Walk back to the last owned turn only. Keep clock evidence, never tool
+// results, user content, or the system prompt embedded in a request header.
+async function readTurn(session, end, signal) {
+  const floor = session.inheritedEventCount
+  const events = []
+  let turn
+  while (end > floor) {
+    const from = Math.max(floor, end - 256)
+    signal?.throwIfAborted()
+    const page = await session.readEvents(from, end)
+    signal?.throwIfAborted()
+    for (let i = page.length - 1; i >= 0; i--) {
+      const { type, time, data } = page[i]
+      if (type === 'turn/end') {
+        if (turn !== undefined || data.reason.kind !== 'interrupted') return
+        turn = data.turn
+      } else if (type === 'turn/start') {
+        if (turn === undefined || data.turn !== turn) return
+        return { turn, start: from + i, events: events.reverse() }
+      } else if (turn !== undefined) {
+        if (type === 'step/start' || type === 'model/selection') events.push({ type, time })
+        if (type === 'request/header') events.push({ type, route: data.header.config })
+        if (type === 'user/message' && ['user', 'astra-limit', recovery, queued].includes(data.source?.kind)) {
+          events.push({ type, source: data.source })
+        }
       }
-      return
-    } else if (closed && !header && event.type === 'request/header') header = event.data.header.config
+    }
+    end = from
   }
 }
 
 // Reuse the host's durable clock and interrupted-turn closer. An inherited
 // prefix or an explicit stop must never become a continuation candidate.
-export async function interrupted(session, config) {
-  const events = await session.readEvents(session.inheritedEventCount)
-  const end = events.findLastIndex(event => event.type === 'turn/end' || event.type === 'turn/start')
-  const last = events[end]
-  if (last?.type !== 'turn/end' || last.data.reason.kind !== 'interrupted') return
-  const start = events.findLastIndex(event => event.type === 'turn/start')
-  if (start < 0 || events[start].data.turn !== last.data.turn) return
+export async function interrupted(session, config, signal) {
   const target = session.requestHeader()?.config
   if (!selected(config, target)) return
+  const last = await readTurn(session, session.seq, signal)
+  if (!last) return
+  // Only 0.2 notices need the model from the preceding interrupted turn.
+  let previous
+  if (last.events.some(e => e.source?.kind === recovery && e.source.model === undefined)) {
+    const prior = await readTurn(session, last.start, signal)
+    if (prior?.turn === last.turn - 1) previous = prior.events.findLast(e => e.route)?.route
+  }
 
   // Only a header in this turn confirms admission. Tool continuations may
   // reuse it until a selection change or fresh input requires another one.
@@ -90,7 +105,7 @@ export async function interrupted(session, config) {
     let restored
     if (notice && matchesNotice(config, notice, route) &&
         (notice.model === route.model || (notice.model === undefined &&
-          previousModel(events, start, notice, config) === route.model))) {
+          matchesNotice(config, notice, previous) && previous.model === route.model))) {
       admitted = true
       restored = notice.deadline
       if (Number.isSafeInteger(notice.expiresAt)) expiresAt = notice.expiresAt
@@ -100,8 +115,7 @@ export async function interrupted(session, config) {
       ? deadlineAt(deadline ?? restored, at, expiresAt)
       : undefined
   }
-  for (let i = start + 1; i < end; i++) {
-    const event = events[i]
+  for (const event of last.events) {
     if (event.type === 'step/start') {
       commitStep()
       if (changed) route = undefined
@@ -110,9 +124,9 @@ export async function interrupted(session, config) {
       if (!Number.isSafeInteger(at) || at < 0 || !Number.isFinite(new Date(deadlineAt(undefined, at)).getTime())) return
     }
     if (event.type === 'model/selection') changed = true
-    if (event.type === 'request/header' && at !== undefined) route = event.data.header.config
+    if (event.type === 'request/header' && at !== undefined) route = event.route
     if (event.type === 'user/message' && at !== undefined) {
-      const source = event.data.source
+      const source = event.source
       if ((source?.kind === 'user' || source?.kind === 'astra-limit') && expiresAt === undefined &&
           Number.isSafeInteger(source.astraMaxDurationMs) && source.astraMaxDurationMs > 0 &&
           Number.isFinite(new Date(at + source.astraMaxDurationMs).getTime())) {
@@ -120,13 +134,13 @@ export async function interrupted(session, config) {
       }
       if (source?.kind === 'user' || source?.kind === recovery || source?.kind === queued) route = undefined
       if (source?.kind === recovery && source.sessionId === session.id &&
-          source.turn === last.data.turn - 1 && Number.isSafeInteger(source.deadline)) notice = source
+          source.turn === last.turn - 1 && Number.isSafeInteger(source.deadline)) notice = source
       if (source?.kind === 'user') admitted = true
     }
   }
   commitStep()
   if (!admitted || !deadline) return
-  return { sessionId: session.id, turn: last.data.turn, deadline, provider: target.provider, model: target.model,
+  return { sessionId: session.id, turn: last.turn, deadline, provider: target.provider, model: target.model,
     ...(expiresAt === undefined ? {} : { expiresAt }) }
 }
 
@@ -150,7 +164,7 @@ export function recoveryCommand(config, primary, current, pending, enabled, agen
       if (action === 'status' && live) return { kind: 'success', text: limitReached(live.expiresAt)
         ? expired : 'Astra Persistent 运行中，当前截止时间为 ' + live.deadline + limitText(live) }
       if (!idle(agent)) return { kind: 'error', text: '会话有进行中或排队的任务。' }
-      const saved = await interrupted(agent.session, config)
+      const saved = await interrupted(agent.session, config, signal)
       signal.throwIfAborted()
       if (!saved || saved.provider !== selection.provider || saved.model !== selection.model) {
         return action === 'status'
