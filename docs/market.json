@@ -544,9 +544,22 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.5.1"
+        "latest": "0.5.2"
       },
       "versions": [
+        {
+          "version": "0.5.2",
+          "publishTimestamp": 1797563532,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "6a5d97fc6a7c908d33a023ff442a11f082dae745",
+            "path": "packages/task-clock"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.2 <=0.3.0"
+          }
+        },
         {
           "version": "0.5.1",
           "publishTimestamp": 1797529568,

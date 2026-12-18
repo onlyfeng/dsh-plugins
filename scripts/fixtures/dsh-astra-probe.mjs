@@ -112,7 +112,7 @@ async function settingsCheck(ctx) {
   assert.deepEqual(await modes(), [true, false, false, false, false])
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, exerciseSettings }) {
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, exerciseSettings }) {
   // Some rc.2 installs predate Astra in pi-ai's built-in model list.
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
@@ -177,8 +177,15 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, ex
             side.agent.model.select({ ...partial, reasoningEffort: 'low' })
             await run(ctx, side.agent, 'explicit side effort')
           } finally { await side.dispose() }
+          if (staleExit) {
+            await settings.update('task-clock', { astraClock: 'local' },
+              settings.describe().find(item => item.ns === 'task-clock').revision)
+            const removed = await ctx.llm.resolveModelInfo(partial.provider, partial.model)
+            assert.deepEqual(removed.reasoning.efforts.map(level => level.id), ['low', 'high'])
+          }
           assert.equal((await command(parent, '/persistent')).kind, 'success')
           assert.equal(parent.model.current().reasoningEffort, 'low')
+          if (staleExit) assert.equal((await command(parent, '/persistent')).kind, 'error')
           await run(ctx, parent, 'restored fixed effort')
           assert.equal(agent.model.current().reasoningEffort, 'medium')
         } finally { await other.dispose() }

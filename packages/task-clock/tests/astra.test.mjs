@@ -30,7 +30,7 @@ class PiAiAdapter {
   async resolveModel(provider, id) {
     const profile = this.config.profiles().get(provider)
     const map = profile?.piProvider.getModels().find(m => m.id === id)?.thinkingLevelMap
-    const offered = levels.filter(level => map?.[level] !== null)
+    const offered = (map?.off ? ['off', ...levels] : levels).filter(level => map?.[level] !== null)
     return { provider, id, reasoning: { efforts: offered.map(id => ({ id })), defaultEffort: profile?.reasoning } }
   }
   async prepareCall(provider, id) {
@@ -60,13 +60,14 @@ function host(input = config) {
     emit(key) { hooks['binding/' + key]?.() },
   }
   const ctx = {
+    llm: { resolveModelInfo: (provider, model, signal) => adapters.get(provider).adapter.resolveModel(provider, model, signal) },
     agents: { turnBoundaryOf: () => ({ lastTurn: 1, openTurnStartSeq: null }) },
     connection: { fetch: { register(route) { hooks.route = route; return () => { delete hooks.route } } } },
     logger: { warn: message => assert.fail(message) },
     effect(setup) { hooks.dispose = setup() },
     tools: { include(obj) { hooks.tools = obj }, guard(fn) { hooks.guard = fn } },
     commands: { register(obj) { hooks[obj.name === 'astra' ? 'command' : obj.name] = obj } },
-    inject(deps, fn) { fn(deps.includes('llm') ? child : ctx) },
+    inject(deps, fn) { fn(deps.includes('piAiProviders') ? child : ctx) },
     on(key, fn) { hooks[key] = fn },
     provide(key) { hooks.service = key },
   }
@@ -205,7 +206,7 @@ test('enabling an empty row detects compatible models, including multiple Astra 
   hooks['binding/dispose']()
 })
 
-test('the toggle restores explicit and default selections per session and route without starting a turn', () => {
+test('the toggle restores explicit and default selections per session and route without starting a turn', async () => {
   const { hooks, agent, routes } = host({})
   const profile = routes.get('example')
   const [entry] = profile.piProvider.getModels()
@@ -214,35 +215,36 @@ test('the toggle restores explicit and default selections per session and route 
   const high = { ...normal, reasoningEffort: 'high' }
   const automatic = { provider: active.provider, model: active.model }
   const a = agent('one', high), b = agent('two', automatic)
-  const toggle = subject => assert.equal(hooks.persistent.handler({ agent: subject, rawInput: '', signal }).kind, 'success')
-  toggle(a)
+  const toggle = async subject => assert.equal((await hooks.persistent.handler({ agent: subject, rawInput: '', signal })).kind, 'success')
+  await toggle(a)
   assert.deepEqual(a.model.current(), active)
   assert.deepEqual(b.model.current(), automatic)
-  toggle(b)
+  await toggle(b)
   a.model.select(fast)
-  toggle(a)
+  await toggle(a)
   assert.equal(a.model.current().reasoningEffort, 'persistent')
-  toggle(a)
+  await toggle(a)
   assert.deepEqual(a.model.current(), fast)
   a.model.select(active)
-  toggle(a)
+  await toggle(a)
   assert.deepEqual(a.model.current(), high)
-  toggle(b)
+  await toggle(b)
   assert.deepEqual(b.model.current(), automatic)
   assert.deepEqual(a.inbox, { nextStep: [], nextTurn: [] })
-  toggle(a)
+  await toggle(a)
   a.model.select(normal)
   a.model.select(active)
-  toggle(a)
+  await toggle(a)
   assert.deepEqual(a.model.current(), normal)
+  entry.thinkingLevelMap.off = 'off'
   a.model.select({ ...normal, reasoningEffort: 'off' })
-  toggle(a)
-  toggle(a)
+  await toggle(a)
+  await toggle(a)
   assert.equal(a.model.current().reasoningEffort, 'off')
   hooks.dispose()
 })
 
-test('a toggle rejects queued work, side sessions, old routes, invalid input and unavailable models', () => {
+test('a toggle rejects queued work, side sessions, old routes, invalid input and unavailable models', async () => {
   const { hooks, agent } = host()
   const queued = agent('queued'), running = agent('running')
   queued.inbox.nextTurn.push({})
@@ -251,12 +253,58 @@ test('a toggle rejects queued work, side sessions, old routes, invalid input and
     agent('child', active, { origin: 'subagent' }), agent('legacy', legacy),
     agent('unsupported', { ...normal, model: 'other' }), agent('missing', null)]) {
     const before = subject.model.current()
-    assert.equal(hooks.persistent.handler({ agent: subject, rawInput: '', signal }).kind, 'error')
+    assert.equal((await hooks.persistent.handler({ agent: subject, rawInput: '', signal })).kind, 'error')
     assert.equal(subject.model.current(), before)
   }
   const subject = agent('args', normal)
-  assert.equal(hooks.persistent.handler({ agent: subject, rawInput: 'on', signal }).kind, 'error')
-  assert.throws(() => hooks.persistent.handler({ agent: subject, rawInput: '', signal: AbortSignal.abort() }), /abort/i)
+  assert.equal((await hooks.persistent.handler({ agent: subject, rawInput: 'on', signal })).kind, 'error')
+  await assert.rejects(hooks.persistent.handler({ agent: subject, rawInput: '', signal: AbortSignal.abort() }), /abort/i)
+  assert.deepEqual(subject.model.current(), normal)
+  hooks.dispose()
+})
+
+test('a stale Persistent selection can exit but cannot re-enter outside the current scope', async () => {
+  const { hooks, agent, raw, original } = host({})
+  const high = { ...normal, reasoningEffort: 'high' }
+  const subject = agent('stale', high)
+  const toggle = async () => (await hooks.persistent.handler({ agent: subject, rawInput: '', signal })).kind
+  assert.equal(await toggle(), 'success')
+  Object.assign(raw, Config({ ...config, provider: 'second' }))
+  hooks['loader/volatile-update']()
+  assert.equal(await toggle(), 'success')
+  assert.deepEqual(subject.model.current(), high)
+  assert.equal(await toggle(), 'error')
+  for (const [reasoning, expected] of [
+    [{ efforts: [{ id: 'low' }, { id: 'medium' }], defaultEffort: 'low' }, 'low'],
+    [{ efforts: [{ id: 'high' }, { id: 'medium' }] }, 'medium'],
+    [undefined, undefined],
+  ]) {
+    subject.model.select(active)
+    original.resolveModel = async () => ({ reasoning })
+    assert.equal(await toggle(), 'success')
+    assert.equal(subject.model.current().reasoningEffort, expected)
+  }
+  subject.model.select(active)
+  original.resolveModel = async () => { throw new Error('model removed') }
+  assert.equal(await toggle(), 'error')
+  assert.deepEqual(subject.model.current(), active)
+  hooks.dispose()
+})
+
+test('an asynchronous toggle never overwrites a newer selection, inbox or model catalog', async () => {
+  const { hooks, agent } = host()
+  const subject = agent('changing')
+  const toggle = () => hooks.persistent.handler({ agent: subject, rawInput: '', signal })
+  const pending = toggle()
+  subject.model.select(normal)
+  assert.equal((await pending).kind, 'error')
+  assert.deepEqual(subject.model.current(), normal)
+  const refresh = toggle()
+  hooks['binding/llm/models-updated'](normal.provider)
+  assert.equal((await refresh).kind, 'error')
+  const input = toggle()
+  subject.inbox.nextTurn.push({})
+  assert.equal((await input).kind, 'error')
   assert.deepEqual(subject.model.current(), normal)
   hooks.dispose()
 })
@@ -265,7 +313,7 @@ test('partial catalogs add only Persistent and use live ordinary levels after a 
   const { hooks, agent, step, adapter, reload } = host()
   const subject = agent('partial', { ...normal, reasoningEffort: 'high' })
   const toggle = () => hooks.persistent.handler({ agent: subject, rawInput: '', signal })
-  assert.equal(toggle().kind, 'success')
+  assert.equal((await toggle()).kind, 'success')
   for (const [offered, preferred, fallback] of [
     [['low', 'max'], 'max', 'max'], [['low', 'xhigh'], undefined, 'low'], [['high'], undefined, 'high'],
     [['xhigh'], undefined, 'xhigh'], [['max'], undefined, 'max'], [['medium', 'high'], 'high', 'high'],
@@ -289,7 +337,7 @@ test('partial catalogs add only Persistent and use live ordinary levels after a 
     assert.equal(plain.wire, offered[0])
     assert.deepEqual(entry.thinkingLevelMap, map)
     hooks['agent/status']({ agent: subject, status: 'idle' })
-    assert.equal(toggle().kind, 'success')
+    assert.equal((await toggle()).kind, 'success')
     assert.equal(subject.model.current().reasoningEffort, fallback)
     subject.model.select(active)
   }
@@ -450,6 +498,40 @@ test('reserving a previously detected provider for legacy use rechecks the same 
   assert.equal(await offered(), 6)
 })
 
+test('an old prepared call cannot borrow a different level after a model edit', async () => {
+  const { hooks, adapter, step, agent, reload } = host()
+  const request = await step(agent('borrow'))
+  const prepared = await adapter.prepareCall(active.provider, active.model, request.signal)
+  const next = profiles()
+  next.get(active.provider).piProvider.getModels()[0].thinkingLevelMap.medium = null
+  reload(next)
+  assert.throws(() => prepared.stream(request), /effort changed/)
+  const fresh = await call(adapter, request)
+  assert.equal(fresh.request.reasoningEffort, 'low')
+  assert.equal(fresh.wire, 'disabled')
+  const [ordinary] = await Array.fromAsync(prepared.stream({ ...request, reasoningEffort: 'high' }))
+  assert.equal(ordinary.wire, 'high')
+  hooks.dispose()
+})
+
+test('resolved metadata without the borrowed level disables entry and stale dispatch', async () => {
+  const { hooks, adapter, original, step, agent } = host()
+  const subject = agent('unavailable')
+  const request = await step(subject)
+  const old = await adapter.prepareCall(active.provider, active.model)
+  original.resolveModel = async () => ({ reasoning: { efforts: [{ id: 'high' }] } })
+  const current = await adapter.prepareCall(active.provider, active.model)
+  assert.deepEqual(current.model.reasoning.efforts, [{ id: 'high' }])
+  assert.equal(hooks.tools.get('clock_sleep', subject), undefined)
+  for (const source of [old, adapter]) assert.throws(() => source.stream(request), /no active task clock/)
+  assert.throws(() => current.stream(request), /selection changed/)
+  const toggle = () => hooks.persistent.handler({ agent: subject, rawInput: '', signal })
+  assert.equal((await toggle()).kind, 'success')
+  assert.equal(subject.model.current().reasoningEffort, 'high')
+  assert.equal((await toggle()).kind, 'error')
+  hooks.dispose()
+})
+
 test('only the exact Responses model gets a new choice and prepared calls preserve their original configuration', async () => {
   const { hooks, adapter, original, agent, step, reload, routes } = host()
   assert.equal(hooks.service, 'astraClockReady')
@@ -600,6 +682,58 @@ test('limits survive settings edits, switches and steers and guard dispatch, ret
   assert.equal(hooks.guard({ agent: agent('other'), toolStep: {} }), undefined)
   assert.equal((await call(adapter, { ...retry, purpose: 'compaction' })).wire, 'medium')
   await assert.rejects(enter(4, active, [input]), /固定时限/)
+  hooks.dispose()
+})
+
+test('a fixed sleep shorter than the budget notices a wall-clock jump at its next minute check', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let now = 0
+  const clock = createClock(() => now)
+  const subject = {}
+  clock.prepare(subject, signal, 0, undefined, day)
+  const result = clock.sleep(subject, half, signal, true)
+  now = day
+  t.mock.timers.tick(60_000)
+  assert.equal(JSON.parse(await result).reason, 'deadline')
+  clock.dispose()
+})
+
+test('long retry waits recheck expiry and stop watching once the retry or step ends', async t => {
+  const start = 1_800_000_000_000
+  const duration = 2 ** 31 + day
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: start })
+  const { agent, step, hooks } = host({ ...config, astraMaxDurationMs: duration })
+  const cancelled = []
+  for (const end of ['llm/retry-started', 'step/end', 'turn/end', 'abort', 'waiting']) {
+    const subject = agent(end), controller = new AbortController()
+    subject.cancel = (reason, options) => cancelled.push([end, reason.kind, options.keepInbox])
+    await step(subject, active, start, controller)
+    const emit = type => hooks['session/event'](subject.session, { type, data: { step: 1, turn: 1, delayMs: duration } })
+    emit('llm/retry')
+    if (end === 'abort') controller.abort()
+    else if (end !== 'waiting') emit(end)
+  }
+  t.mock.timers.tick(60_000)
+  assert.deepEqual(cancelled, [])
+  t.mock.timers.setTime(start + duration)
+  t.mock.timers.tick(60_000)
+  assert.deepEqual(cancelled, [['waiting', 'hook', true]])
+  hooks.dispose()
+})
+
+test('a pruned in-flight step still guards late tools while an ordinary step remains unlimited', async t => {
+  const start = 1_800_000_000_000
+  t.mock.timers.enable({ apis: ['Date'], now: start })
+  const { agent, step, hooks, raw } = host({ ...config, astraMaxDurationMs: 1000 })
+  const subject = agent('late')
+  const controller = new AbortController()
+  await step(subject, active, start, controller)
+  Object.assign(raw, Config({ ...config, provider: 'second' }))
+  hooks['loader/volatile-update']()
+  t.mock.timers.tick(1000)
+  assert.match(hooks.guard({ agent: subject, toolStep: {} }), /固定时限/)
+  await step(subject, normal, Date.now(), controller, 2)
+  assert.equal(hooks.guard({ agent: subject, toolStep: {} }), undefined)
   hooks.dispose()
 })
 
