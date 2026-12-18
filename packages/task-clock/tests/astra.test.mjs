@@ -837,7 +837,8 @@ test('only a Persistent stream with the gateway concurrency code delegates to th
     const error = Object.freeze({ ...failure, message: prefix + message })
     assert.deepEqual(await finish(request, error), { ...error, code: 'RATE_LIMIT' })
   }
-  for (const text of ['gateway_concurrency_limit', 'Error Code undefined: gateway_concurrency_limit', 'unknown: ' + message]) {
+  for (const text of ['gateway_concurrency_limit', 'Error Code undefined: gateway_concurrency_limit',
+    'Error Code null: ' + message, 'Error Code unknown: ' + message, 'Error Code : ' + message, 'unknown: ' + message]) {
     const error = { ...failure, message: text }
     assert.deepEqual(await finish(request, error), { ...error, code: 'RATE_LIMIT' })
   }
@@ -845,6 +846,8 @@ test('only a Persistent stream with the gateway concurrency code delegates to th
     { ...failure, message: 'invalid_model: ' + message },
     { ...failure, message: 'gateway_concurrency_limit_unrelated: rejected' },
     { ...failure, message: 'Error Code insufficient_quota: ' + message },
+    { ...failure, message: 'Error Code other: ' + message },
+    { ...failure, message: 'Error Code null: Too many requests in flight' },
     { ...failure, message: 'Concurrency limit exceeded' },
     { ...failure, code: 'QUOTA_EXCEEDED' },
     { ...failure, status: 403 },
@@ -857,10 +860,26 @@ test('only a Persistent stream with the gateway concurrency code delegates to th
 test('only an explicit disabled-effort 400 gets a hint, with original details and no retry', async () => {
   const { hooks, adapter, agent, step } = host()
   const req = await step(agent('reject'))
+  const rejection = 'Invalid value for "reasoning.effort": "disabled".'
+  const wrapped = error => 'example API error (400): ' + JSON.stringify(error)
   for (const [status, message, hint] of [[400, 'Unsupported reasoning effort: "disabled"', true],
     [400, 'Invalid value for "reasoning.effort": "disabled"', true],
     [400, '"disabled" is not supported for "reasoning.effort"', true],
     [400, 'example API error (400): ' + JSON.stringify({ message: 'Unsupported reasoning effort: "disabled"' }), true],
+    [400, wrapped({ param: 'reasoning.effort', message: rejection }), true],
+    [400, rejection.replaceAll('"', '\\"'), true],
+    [400, wrapped({ error: { param: null, message: rejection } }), true],
+    [400, wrapped({ message: 'Invalid input format.', received: rejection }), false],
+    [400, wrapped({ message: 'Invalid value for "input": got ' + rejection }), false],
+    [400, wrapped({ message: 'The tool input was: Unsupported reasoning effort: disabled' }), false],
+    [400, 'example API error (400): 400 ' + JSON.stringify(rejection), true],
+    [400, wrapped({ message: "Unsupported value: 'disabled' is not supported for 'reasoning.effort' with this model." }), true],
+    [400, wrapped({ param: 'input', message: rejection }), false],
+    [400, wrapped({ message: 'Invalid value for "reasoning.effort": "disabled-legacy".' }), false],
+    [400, wrapped({ message: '"not-disabled" is not supported for "reasoning.effort"' }), false],
+    [400, wrapped({ message: '"disabled" is not supported for "reasoning.effort.default"' }), false],
+    [400, wrapped({ message: { detail: rejection } }), false],
+    [400, wrapped({ message: rejection }).slice(0, -1), false],
     [undefined, 'API error (400): Invalid value for reasoning.effort: disabled', true],
     [undefined, 'Unsupported reasoning effort: disabled', false],
     [403, 'API error (400): Unsupported reasoning effort: disabled', false],
