@@ -57,14 +57,26 @@ function withChoice(info, config, base) {
   }
 }
 
-function rejectsDisabled(failure) {
-  if (typeof failure.message !== 'string') return false
-  if (failure.status !== 400 && !(failure.status == null && /^API error \(400\):/i.test(failure.message))) return false
-  // pi-ai may retain the JSON-escaped quotes around the field and value.
-  const text = failure.message.replaceAll('\\"', '"')
-  return /\bunsupported reasoning[. ]effort\s*:?\s*["']?disabled\b/i.test(text) ||
-    /\binvalid value for\s+["']?reasoning[. ]effort["']?\s*:\s*["']?disabled\b/i.test(text) ||
-    /\bdisabled\b["']?\s+is not supported for\s+["']?reasoning[. ]effort\b/i.test(text)
+function rejectsDisabled({ status, message }) {
+  if (typeof message !== 'string') return false
+  const prefix = /^(?:\S+ )?API error \(400\):\s*/i
+  if (status !== 400 && !(status == null && prefix.test(message))) return false
+  // pi-ai can return a JSON object or a quoted message. Ignore echoed input.
+  let text = message.replace(prefix, '').trim()
+  if (text.startsWith('{') || text.startsWith('400 "')) {
+    try {
+      const body = JSON.parse(text.replace(/^400 /, ''))
+      const error = body.error ?? body
+      const param = error.param ?? body.param
+      if (param != null && param !== 'reasoning.effort') return false
+      text = typeof error === 'string' ? error : error.message
+    } catch { return false }
+  }
+  if (typeof text !== 'string') return false
+  text = text.replaceAll('\\"', '"')
+  return /^unsupported reasoning[. ]effort\s*:?\s*["']?disabled\b(?![-.]\w)/i.test(text) ||
+    /^invalid value for\s+["']?reasoning[. ]effort["']?\s*:\s*["']?disabled\b(?![-.]\w)/i.test(text) ||
+    /^(?:unsupported value:\s*)?["']?disabled["']?\s+is not supported for\s+["']?reasoning[. ]effort\b(?![-.]\w)/i.test(text)
 }
 
 async function* persistentStream(stream) {
@@ -74,7 +86,7 @@ async function* persistentStream(stream) {
     // Responses can report a gateway limit inside a successful HTTP stream.
     // Leave scheduling, retry limits and cancellation to DSH's provider policy.
     if (failure?.code === 'PI_AI_ERROR' && failure.status === undefined &&
-        /^(?:Error Code (?:undefined:\s*)?|unknown:\s*)?gateway_concurrency_limit(?:\s*:|$)/i.test(failure.message)) {
+        /^(?:Error Code (?:undefined|null|unknown)?:\s*|Error Code |unknown:\s*)?gateway_concurrency_limit(?:\s*:|$)/i.test(failure.message)) {
       yield { ...chunk, reason: { ...reason, failure: { ...failure, code: 'RATE_LIMIT' } } }
     } else if (failure && rejectsDisabled(failure)) {
       const message = failure.message + '\nAstra Persistent requires a Responses route that accepts reasoning.effort="disabled". Check the route or select a fixed effort.'
