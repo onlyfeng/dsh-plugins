@@ -79,15 +79,22 @@ function rejectsDisabled({ status, message }) {
     /^(?:unsupported value:\s*)?["']?disabled["']?\s+is not supported for\s+["']?reasoning[. ]effort\b(?![-.]\w)/i.test(text)
 }
 
+// Responses can send an error inside a successful HTTP stream. Only classify
+// known pi-ai messages and leave retry limits, backoff and cancellation to DSH.
+function streamFailureCode(failure) {
+  if (failure?.code !== 'PI_AI_ERROR' || failure.status !== undefined || typeof failure.message !== 'string') return
+  const text = failure.message.replace(/^(?:Error Code (?:undefined|null|unknown)?:\s*|Error Code |unknown:\s*)/i, '')
+  if (/^gateway_concurrency_limit(?:\s*:|$)/i.test(text)) return 'RATE_LIMIT'
+  if (/^(?:upstream_http2_stream_failed:\s*)?Upstream HTTP\/2 stream failed$/i.test(text)) return 'TRANSPORT'
+}
+
 async function* persistentStream(stream) {
   for await (const chunk of stream) {
     const reason = chunk.type === 'finish' && chunk.reason
     const failure = reason?.kind === 'error' && reason.failure
-    // Responses can report a gateway limit inside a successful HTTP stream.
-    // Leave scheduling, retry limits and cancellation to DSH's provider policy.
-    if (failure?.code === 'PI_AI_ERROR' && failure.status === undefined &&
-        /^(?:Error Code (?:undefined|null|unknown)?:\s*|Error Code |unknown:\s*)?gateway_concurrency_limit(?:\s*:|$)/i.test(failure.message)) {
-      yield { ...chunk, reason: { ...reason, failure: { ...failure, code: 'RATE_LIMIT' } } }
+    const code = streamFailureCode(failure)
+    if (code) {
+      yield { ...chunk, reason: { ...reason, failure: { ...failure, code } } }
     } else if (failure && rejectsDisabled(failure)) {
       const message = failure.message + '\nAstra Persistent requires a Responses route that accepts reasoning.effort="disabled". Check the route or select a fixed effort.'
       yield { ...chunk, reason: { ...reason, failure: { ...failure, message } } }
