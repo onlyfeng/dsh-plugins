@@ -68,11 +68,12 @@ function toggleCommand(config, runtime, previous, llm) {
 
 function instructions(request, [read, sleep]) {
   return [
-    'Respect the user’s scope, corrections, shorter limits and stops. Inspect relevant context. Continue useful work until verified or blocked on the user. Finish early when done.',
-    'Resume from verified state after compaction. Parallelize independent tools when useful. Share material findings and limitations.',
-    'The local 24-hour deadline renews on the next step after 12 hours, subject to any fixed limit. Prefer completion signals.',
+    'Respect the user’s scope, corrections, shorter limits and stops. Inspect relevant context. Take authorized next steps directly. Respect required approvals and avoid inventing new ones.',
+    'Before ending substantial work, consider what “keep going” would mean. Complete any remaining step that materially advances or verifies the goal. Finish early when done.',
+    'Across waits and compaction, keep the goal, verified progress, stopping condition and next check in context. Share material findings and limitations. When blocked or nearing a fixed limit, report verified progress, the blocker and remaining work.',
+    'The local 24-hour deadline renews on the next step after 12 hours, subject to any fixed limit.',
     visible(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline.',
-    visible(request, sleep.name) && 'Use ' + sleep.name + ' only for necessary waits. New input wakes it. Keep the next check and stopping condition in context and check the result on wake.',
+    visible(request, sleep.name) && 'Prefer completion signals. Use ' + sleep.name + ' only for necessary waits. Space checks according to expected progress and back off for slow jobs. New input wakes it. Check the result on wake.',
     visible(request, 'ask_user_question') && 'When an unresolved decision belongs to the user, use ask_user_question, including at the end of a turn. Follow the dedicated plan approval flow when applicable.',
   ].filter(Boolean).join('\n')
 }
@@ -81,7 +82,7 @@ function reminder(time) {
   return [
     '<persistent_mode>',
     'The task deadline is ' + time.deadline + '.',
-    time.expiresAt !== undefined && 'Fixed limit: ' + new Date(time.expiresAt).toISOString() + '. Finish before it.',
+    time.expiresAt !== undefined && 'Fixed limit: ' + new Date(time.expiresAt).toISOString() + '. It cannot renew. Leave time to report progress and any unfinished work.',
     '</persistent_mode>',
     '<current_time_reminder>It is ' + time.time + '.</current_time_reminder>',
   ].filter(Boolean).join('\n')

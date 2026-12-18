@@ -22,6 +22,7 @@ const limits = semver.gte(clock.version, '0.4.0')
 const toggle = semver.gte(clock.version, '0.5.0')
 const concurrency = semver.gte(clock.version, '0.5.1')
 const staleExit = semver.gte(clock.version, '0.5.2')
+const quotedEffort = semver.gte(clock.version, '0.5.3')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
 const sandbox = profileSandbox('probe')
@@ -56,7 +57,8 @@ const server = createServer(async (req, res) => {
   list.push(request)
   if (i === 16) {
     res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'Unsupported reasoning effort: disabled' } }))
+    const message = quotedEffort ? 'Unsupported reasoning effort: "disabled"' : 'Unsupported reasoning effort: disabled'
+    res.end(JSON.stringify({ error: { message } }))
     return
   }
   if (limits && i === 25) {
@@ -177,7 +179,7 @@ try {
   assert.equal(new Set(deadlines.slice(0, 3)).size, 1)
   if (concurrency) {
     assert.equal(throttled.body.reasoning.effort, 'disabled')
-    assert.ok(throttled.body.input.at(-1).content.includes(deadlines[1]))
+    assert.deepEqual(throttled.body.input.at(-1), requests[1].body.input.at(-1))
   }
   assert.equal(deadlines[13], deadlines[14])
   assert.notEqual(deadlines[14], deadlines[15])

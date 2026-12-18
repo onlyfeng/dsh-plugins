@@ -16,8 +16,8 @@ const log = [start(), step(10), user(), header(), step(half + 9), end()]
 
 function session(events = log, inheritedEventCount = 0) {
   return {
-    id: 's', inheritedEventCount,
-    readEvents: async from => events.slice(from),
+    id: 's', inheritedEventCount, seq: events.length,
+    readEvents: async (from, to) => events.slice(from, to),
     requestHeader: () => events.findLast(e => e.type === 'request/header')?.data.header,
   }
 }
@@ -34,6 +34,40 @@ test('recovery requires an interrupted, admitted turn owned by this session', as
     [...log, start(2)], [...log, start(2), end('interrupted', 2)]]) {
     assert.equal(await interrupted(session(events), config), undefined)
   }
+})
+
+test('recovery pages backward, skips old turns and stops at the inherited boundary', async () => {
+  const tools = Array(600).fill({ type: 'tool/result' })
+  const history = [...tools, ...log.slice(0, 4), ...tools, ...log.slice(4)]
+  const subject = session(history)
+  const ranges = []
+  subject.readEvents = async (from, end) => {
+    ranges.push([from, end])
+    return history.slice(from, end)
+  }
+  assert.deepEqual(await interrupted(subject, config), await interrupted(session(), config))
+  assert.deepEqual(ranges, [[950, 1206], [694, 950], [438, 694]])
+  subject.inheritedEventCount = 601
+  assert.equal(await interrupted(subject, config), undefined)
+  assert.deepEqual(ranges.at(-1), [601, 694])
+  const finished = session([...history, end('completed', 2)])
+  finished.readEvents = async (from, to) => {
+    assert.equal(to - from, 256)
+    return [end('completed', 2)]
+  }
+  assert.equal(await interrupted(finished, config), undefined)
+})
+
+test('a cancelled lookup reads no further pages and never queues a recovery', async () => {
+  const controller = new AbortController()
+  const subject = session([...log, ...Array(500).fill({ type: 'tool/result' })])
+  let reads = 0
+  subject.readEvents = async () => { reads++; controller.abort(); return [] }
+  const agent = { session: subject, model: { current: () => route }, status: 'idle',
+    inbox: { nextStep: [], nextTurn: [] }, followup: () => assert.fail('cancelled') }
+  const cmd = recoveryCommand(config, () => true, () => undefined, new WeakMap(), () => true, {})
+  await assert.rejects(cmd.handler({ agent, rawInput: 'recover', signal: controller.signal }), { name: 'AbortError' })
+  assert.equal(reads, 1)
 })
 
 test('recovery never borrows a previous turn or pre-switch header for new input', async () => {
@@ -215,6 +249,7 @@ test('a 0.2 recovery uses the interrupted turn header after selecting Fast and s
     ...previous, start(2), step(100), user(old), header(target), end('interrupted', 2),
   ]), updated)
   assert.equal((await attempt(log, route))?.deadline, day + 10)
+  assert.equal((await attempt([...log.slice(0, -1), ...Array(400).fill({ type: 'tool/result' }), end()], route))?.deadline, day + 10)
   assert.equal(await attempt(log, fast), undefined)
   assert.equal(await attempt([], fast), undefined)
   assert.equal(await attempt([start(), step(10), user(), header(normal), end()], route), undefined)
