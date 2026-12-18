@@ -112,7 +112,7 @@ async function settingsCheck(ctx) {
   assert.deepEqual(await modes(), [true, false, false, false, false])
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, exerciseSettings }) {
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, exerciseSettings }) {
   // Some rc.2 installs predate Astra in pi-ai's built-in model list.
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
@@ -199,8 +199,9 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
     const events = await run(ctx, agent, 'read and wait')
     if (concurrency) {
       const retries = events.filter(event => event.type === 'llm/retry')
-      assert.deepEqual(retries.map(event => event.data.failure.code), ['RATE_LIMIT'])
-      assert.equal(events.filter(event => event.type === 'llm/retry-started').length, 1)
+      const codes = http2 ? ['RATE_LIMIT', 'TRANSPORT'] : ['RATE_LIMIT']
+      assert.deepEqual(retries.map(event => event.data.failure.code), codes)
+      assert.equal(events.filter(event => event.type === 'llm/retry-started').length, codes.length)
     }
     const results = events.filter(event => event.type === 'tool/result').map(event => event.data.message)
     assert.equal(results.length, 2)

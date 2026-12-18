@@ -857,6 +857,33 @@ test('only a Persistent stream with the gateway concurrency code delegates to th
   hooks.dispose()
 })
 
+test('only an explicit Persistent HTTP/2 stream failure delegates to the host transport policy', async () => {
+  const { hooks, adapter, agent, step } = host()
+  const request = await step(agent('transport'))
+  const prepared = await adapter.prepareCall(request.provider, request.model, request.signal)
+  const message = 'Upstream HTTP/2 stream failed'
+  const failure = { code: 'PI_AI_ERROR', message, requestId: 'req_2', providerRetryAfterMs: 250 }
+  const finish = async (input, error) => {
+    const events = await Array.fromAsync(prepared.stream({ ...input, failure: error }))
+    return events.at(-1).reason.failure
+  }
+  for (const prefix of ['', 'Error Code undefined: ', 'unknown: ', 'upstream_http2_stream_failed: ']) {
+    const error = Object.freeze({ ...failure, message: prefix + message })
+    assert.deepEqual(await finish(request, error), { ...error, code: 'TRANSPORT' })
+  }
+  for (const other of [
+    { ...failure, message: 'invalid_model: ' + message },
+    { ...failure, message: 'Error Code insufficient_quota: ' + message },
+    { ...failure, message: 'Invalid input: ' + message },
+    { ...failure, message: message + ' because the model is unavailable' },
+    { ...failure, code: 'QUOTA' },
+    { ...failure, status: 403 },
+  ]) assert.equal(await finish(request, other), other)
+  assert.equal(await finish({ ...request, purpose: 'compaction' }, failure), failure)
+  assert.equal(await finish({ ...request, reasoningEffort: 'high' }, failure), failure)
+  hooks.dispose()
+})
+
 test('only an explicit disabled-effort 400 gets a hint, with original details and no retry', async () => {
   const { hooks, adapter, agent, step } = host()
   const req = await step(agent('reject'))
