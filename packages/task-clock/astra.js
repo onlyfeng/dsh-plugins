@@ -1,4 +1,4 @@
-import { createClock, createTools, expired, limitReached } from './clock.js'
+import { createClock, createTools, expired, limitReached, untilCheck } from './clock.js'
 import { intercept, isAstra, persistent, selected, targeted } from './astra-adapter.js'
 import { admitRecovery, idle, markLimit, recoveryCommand } from './recovery.js'
 
@@ -13,32 +13,52 @@ const visible = (request, name) => request.tools?.some(tool => tool.name === nam
 // Model selection belongs to DSH. Only the return effort is ephemeral.
 const routeKey = ({ provider, model }) => JSON.stringify([provider, model])
 
-function toggleCommand(config, runtime, previous) {
+function toggleCommand(config, runtime, previous, llm) {
   return {
     name: persistent,
     description: '仅在当前会话切换 Astra 持续模式，再次执行恢复普通档',
-    handler({ agent, rawInput, signal }) {
+    async handler({ agent, rawInput, signal }) {
       if (rawInput.trim()) return { kind: 'error', text: '使用 /persistent，无需参数。' }
       if (!primary(agent)) return { kind: 'error', text: '只支持主会话。' }
       if (!idle(agent)) return { kind: 'error', text: '会话有进行中或排队的任务。' }
       signal.throwIfAborted()
       const selection = agent.model.current()
-      const choices = selection && runtime.choices(selection)
-      if (!choices || selection.provider === config.legacyProvider) {
-        return { kind: 'error', text: '请先选择已注册 Persistent 档的 Astra 模型。' }
-      }
+      const unavailable = { kind: 'error', text: '请先选择已注册 Persistent 档的 Astra 模型。' }
+      if (!isAstra(selection?.model) || selection.provider === config.legacyProvider) return unavailable
+      const { session } = agent
+      const { seq } = session
       const { provider, model, reasoningEffort } = selection
+      const choices = runtime.choices(selection)
+      const revision = runtime.revision
+      let info
+      try { info = await llm.resolveModelInfo(provider, model, signal) }
+      catch {
+        signal.throwIfAborted()
+        return { kind: 'error', text: '无法确认当前模型的档位，请重新选择模型。' }
+      }
+      signal.throwIfAborted()
+      if (!info) return unavailable
+      const current = agent.model.current()
+      if (!runtime.live || revision !== runtime.revision || choices !== runtime.choices(selection) ||
+          session !== agent.session || seq !== session.seq || !idle(agent) || current?.provider !== provider ||
+          current.model !== model || current.reasoningEffort !== reasoningEffort) {
+        return { kind: 'error', text: '会话或模型已更改，请重新执行 /persistent。' }
+      }
+      const offers = id => info.reasoning?.efforts?.some(level => level.id === id)
       const key = routeKey(selection)
-      const saved = previous.get(agent.session) ?? new Map()
+      const saved = previous.get(session) ?? new Map()
       if (reasoningEffort !== persistent) {
+        if (!choices?.available || !offers(persistent)) return unavailable
         agent.model.select({ provider, model, reasoningEffort: persistent })
         saved.set(key, reasoningEffort)
-        previous.set(agent.session, saved)
+        previous.set(session, saved)
         return { kind: 'success', text: '当前会话已开启 Persistent。再次执行 /persistent 可恢复普通档。' }
       }
       const last = saved.get(key)
-      const restore = saved.has(key) && (last === undefined || choices.offered.includes(last))
-        ? last : choices.preferred
+      // The model can outlive its Persistent registration or its old levels.
+      const restore = saved.has(key) && (last === undefined || offers(last)) ? last :
+        [choices?.preferred, info.reasoning?.defaultEffort, 'medium', 'low', 'high', 'xhigh', 'max']
+          .find(id => id && id !== persistent && offers(id))
       agent.model.select(restore === undefined ? { provider, model } : { provider, model, reasoningEffort: restore })
       saved.delete(key)
       return { kind: 'success', text: '当前会话已切回 ' + (restore ?? '模型默认档') + '。' }
@@ -93,6 +113,17 @@ export function applyAstra(ctx, config) {
     const step = steps.get(agent.session.id)
     return step?.agent === agent ? step : undefined
   }
+  // Only watch the host's retry delay. Never cancel a request already in flight.
+  function watchRetry(step, delayMs) {
+    const ms = untilCheck(step.expiresAt)
+    if (delayMs < ms || step.signal.aborted) return
+    step.retryTimer = setTimeout(async () => {
+      if (find(step.agent) !== step || step.signal.aborted) return
+      if (!limitReached(step.expiresAt)) return watchRetry(step, delayMs)
+      try { await step.agent.cancel({ kind: 'hook', reason: expired }, { keepInbox: true }) }
+      catch { /* Dispatch also checks the limit if the host has already moved on. */ }
+    }, Math.max(0, ms))
+  }
   function finish(agent) {
     clock.finish(agent)
     pending.delete(agent)
@@ -137,7 +168,7 @@ export function applyAstra(ctx, config) {
     if (event.type === 'model/selection' && event.data.reasoningEffort !== persistent) {
       previous.get(session)?.delete(routeKey(event.data))
     }
-    if (!['step/start', 'turn/end', 'llm/retry', 'llm/retry-started'].includes(event.type)) return
+    if (!['step/start', 'step/end', 'turn/end', 'llm/retry', 'llm/retry-started'].includes(event.type)) return
     const step = steps.get(session.id)
     if (step?.agent.session !== session || step.turn !== event.data.turn) return
     if (event.type === 'turn/end') finish(step.agent)
@@ -145,17 +176,9 @@ export function applyAstra(ctx, config) {
       if (step.duration) step.expiresAt = event.time + step.duration
       limits.set(step.signal, step.expiresAt)
       step.time = clock.prepare(step.agent, step.signal, event.time, step.restored, step.expiresAt)
-    } else if (step.active && event.data.step === step.step && step.expiresAt !== undefined) {
+    } else if (event.data.step === step.step && step.time?.expiresAt !== undefined) {
       clearTimeout(step.retryTimer)
-      // End only a host retry wait that would outlast the fixed limit.
-      const remaining = step.expiresAt - Date.now()
-      if (event.type === 'llm/retry' && event.data.delayMs >= remaining) {
-        step.retryTimer = setTimeout(() => {
-          if (find(step.agent) === step && step.active && !step.signal.aborted) {
-            step.agent.cancel({ kind: 'hook', reason: expired }, { keepInbox: true })
-          }
-        }, Math.max(0, remaining))
-      }
+      if (event.type === 'llm/retry') watchRetry(step, event.data.delayMs)
     }
   }, { global: true })
   ctx.on('agent/inbox/inserted', ({ agent }) => clock.interrupt(agent))
@@ -168,15 +191,16 @@ export function applyAstra(ctx, config) {
   let warned = false
   const runtime = {
     live: true,
+    revision: 0,
     views: new WeakMap(),
     choices: () => undefined,
-    supports(selection) { return !!this.choices(selection) },
+    supports(selection) { return !!this.choices(selection)?.available },
     prune() {
       for (const step of steps.values()) {
         if (step.active && (!selected(config, step.modelSelection) || !runtime.supports(step.modelSelection))) {
           clock.finish(step.agent)
+          // Keep the admitted step's limit for late tools from its in-flight request.
           step.active = false
-          step.time = undefined
         }
       }
     },
@@ -226,10 +250,10 @@ export function applyAstra(ctx, config) {
     getAll: agent => available(agent) ? tools : [],
     get: (id, agent) => available(agent) ? tools.find(tool => tool.name === id) : undefined,
   })
-  ctx.inject(['commands', 'agents'], child => {
+  ctx.inject(['commands', 'agents', 'llm'], child => {
     child.commands.register(recoveryCommand(config, primary, agent => find(agent)?.time, pending, enabled, child.agents))
     try {
-      child.commands.register(toggleCommand(config, runtime, previous))
+      child.commands.register(toggleCommand(config, runtime, previous, child.llm))
     } catch (error) {
       if (!error.message.includes('command "persistent" is already registered')) throw error
       ctx.logger.warn('Another plugin owns /persistent. Choose Persistent in the effort picker.')

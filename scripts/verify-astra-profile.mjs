@@ -21,6 +21,7 @@ assert.equal(clock.name, '@onlyfeng/dsh-task-clock')
 const limits = semver.gte(clock.version, '0.4.0')
 const toggle = semver.gte(clock.version, '0.5.0')
 const concurrency = semver.gte(clock.version, '0.5.1')
+const staleExit = semver.gte(clock.version, '0.5.2')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
 const sandbox = profileSandbox('probe')
@@ -96,7 +97,7 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy' } }
       : { id: 'task-clock', disabled: false },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }

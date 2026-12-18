@@ -12,11 +12,7 @@ function fixedEfforts(profile, entry) {
   if (!fixed.length) return
   const base = fixed.includes('medium') ? 'medium' : fixed[0]
   const preferred = fixed.includes(profile.reasoning) ? profile.reasoning : base
-  // Explicit choices (including off) can be wider than the safe defaults.
-  // pi-ai uses null for a missing tier and requires explicit xhigh/max.
-  const offered = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].filter(id =>
-    map[id] !== null && map[id] !== 'disabled' && (map[id] !== undefined || !['xhigh', 'max'].includes(id)))
-  return { base, preferred, offered }
+  return { base, preferred }
 }
 
 // Read the resolved model so catalog defaults and model overrides have
@@ -47,8 +43,7 @@ export function selected(config, value) {
 
 function withChoice(info, config, base) {
   const reasoning = info.reasoning
-  if (!reasoning?.efforts?.some(level => level.id === base) ||
-      reasoning.efforts.some(level => level.id === persistent)) return info
+  if (reasoning.efforts.some(level => level.id === persistent)) return info
   return {
     ...info,
     reasoning: {
@@ -115,6 +110,7 @@ export function decorate(base, config, runtime) {
     const entry = profile?.piProvider?.getModels?.().find(item => item.id === model)
     if (compatibility(profile, entry, legacy) !== 'available') return
     const efforts = legacy ? { base: 'medium', preferred: 'medium' } : fixedEfforts(profile, entry)
+    efforts.available = true
     const pair = {
       legacy, efforts,
       plain: legacy ? view(base, profile, entry, 'medium', 'medium') : base,
@@ -125,6 +121,14 @@ export function decorate(base, config, runtime) {
     views.set(profile, models)
     return pair
   }
+  function resolved(pair, info) {
+    if (!pair || pair.legacy) return info
+    const { efforts } = pair
+    efforts.available = !!info.reasoning?.efforts?.some(level => level.id === efforts.base)
+    if (efforts.available) return withChoice(info, config, efforts.base)
+    runtime.prune()
+    return info
+  }
   function dispatch(plain, local, efforts, request) {
     // A saved scope change must never send a stale local effort to pi-ai.
     if (request.reasoningEffort === persistent && isAstra(request.model) &&
@@ -134,6 +138,11 @@ export function decorate(base, config, runtime) {
     if (!local && !isAstra(request.model)) return plain.stream(request)
     const planned = runtime.plan(request, efforts)
     if (!planned.persistent) return plain.stream(planned.request)
+    // A prepared endpoint stays frozen, but its borrowed level must still exist.
+    const current = runtime.choices(request)
+    if (!efforts.available || !current?.available || current.base !== efforts.base) {
+      throw new Error('Astra Persistent effort changed. Select an available effort and retry.')
+    }
     return persistentStream(local.stream({ ...planned.request, reasoningEffort: efforts.base }))
   }
 
@@ -142,7 +151,7 @@ export function decorate(base, config, runtime) {
       if (key === 'resolveModel') return async (provider, model, signal) => {
         const pair = lookup(provider, model)
         const info = await adapter.resolveModel(provider, model, signal)
-        return pair && !pair.legacy ? withChoice(info, config, pair.efforts.base) : info
+        return pair && pair === lookup(provider, model) ? resolved(pair, info) : info
       }
       if (key === 'prepareCall') return async (provider, model, signal) => {
         const pair = lookup(provider, model)
@@ -156,10 +165,12 @@ export function decorate(base, config, runtime) {
           pair.plain.prepareCall(provider, model, signal),
           pair.local.prepareCall(provider, model, signal),
         ])
+        const resolvedModel = resolved(pair, plain.model)
+        const prepared = pair.efforts.available ? local : undefined
         return {
           ...plain,
-          model: pair.legacy ? plain.model : withChoice(plain.model, config, pair.efforts.base),
-          stream: request => dispatch(plain, local, pair.efforts, request),
+          model: resolvedModel,
+          stream: request => dispatch(plain, prepared, pair.efforts, request),
         }
       }
       if (key === 'stream') return request => {
@@ -215,6 +226,7 @@ export function intercept(ctx, config, runtime) {
     let released = false
     function bind() {
       if (released) return
+      runtime.revision++
       for (const row of registry.values()) {
         const base = row.adapter
         if (originals.has(base) || base?.constructor?.name !== 'PiAiAdapter') continue
@@ -232,10 +244,12 @@ export function intercept(ctx, config, runtime) {
     }
     bind()
     child.on('llm/adapters-updated', bind, { prepend: true })
+    child.on('llm/models-updated', () => { runtime.revision++ })
     // Editing a pi-ai model list can leave the adapter registration unchanged.
     // Let all provider rows apply the edit before checking the original steps.
     child.on('loader/volatile-update', paths => {
       if (!paths.some(([key]) => key === 'providers' || key === 'models')) return
+      runtime.revision++
       queueMicrotask(() => { if (!released) runtime.prune() })
     }, { global: true })
     notify = refresh

@@ -1,5 +1,5 @@
 // One clock per agent and turn. The host owns scheduling and cancellation.
-import { setTimeout as delay } from 'node:timers/promises'
+import timers from 'node:timers/promises'
 
 const hour = 3_600_000
 export const maxSleepMs = 12 * hour
@@ -15,6 +15,8 @@ export function deadlineAt(previous, at, expiresAt = Infinity) {
 
 export const expired = 'Astra Persistent 已达到本轮固定时限。请发送新任务继续。'
 export const limitReached = (expiresAt, at = Date.now()) => expiresAt !== undefined && at >= expiresAt
+// Recheck fixed wall-clock limits after a suspended machine or a clock jump.
+export const untilCheck = (expiresAt, at = Date.now()) => Math.min(60_000, expiresAt - at)
 
 export function guidance(read, sleep) {
   return [
@@ -77,15 +79,12 @@ export function createClock(now = Date.now) {
     if (agent.inbox?.nextStep?.length || queued().some(m => !turn.notified.has(key(m)))) input.abort()
     const wake = AbortSignal.any([signal, turn.signal, input.signal])
     const start = performance.now()
-    const remaining = turn.expiresAt === undefined ? Infinity : turn.expiresAt - now()
     try {
-      if (duration < remaining) await delay(duration, undefined, { signal: wake })
+      if (turn.expiresAt === undefined) await timers.setTimeout(duration, undefined, { signal: wake })
       else {
-        // A timer may wake just before the wall clock reaches the limit.
-        let ms = remaining
-        while (ms > 0) {
-          await delay(Math.ceil(ms), undefined, { signal: wake })
-          ms = Math.min(turn.expiresAt - now(), start + duration - performance.now())
+        const remaining = () => Math.min(untilCheck(turn.expiresAt, now()), start + duration - performance.now())
+        for (let ms = remaining(); ms > 0; ms = remaining()) {
+          await timers.setTimeout(Math.ceil(ms), undefined, { signal: wake })
         }
       }
     } catch (error) {
