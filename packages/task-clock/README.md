@@ -9,7 +9,7 @@
 
 ## 启用 GPT-6.3 Astra 持续模式
 
-支持 DSH `>=0.3.0-rc.2 <=0.3.0`。插件 0.5.3 已在 CLI `0.3.0-rc.2` 和桌面端 `0.3.0-rc.4` 验证。如果已经能通过 pi-ai 的 Responses 路由使用兼容的 Astra 普通档，安装和启用后就能选择持续档，无需编辑 YAML。
+支持 DSH `>=0.3.0-rc.2 <=0.3.0`。插件 0.5.6 已在 CLI `0.3.0-rc.2` 和桌面端 `0.3.0-rc.4` 使用本地模拟网关验证。如果已经能通过 pi-ai 的 Responses 路由使用兼容的 Astra 普通档，安装和启用后就能选择持续档，无需编辑 YAML。
 
 1. 桌面端在「插件 → 发现」添加[插件索引](https://onlyfeng.github.io/dsh-plugins/market.json)，安装「Persistent 持续模式与任务时钟」。如果没有「发现」标签页，请先在「插件 → 实验性插件」启用「自定义插件索引」。
 2. 打开已安装的插件详情页。在「包含的组件」中打开任务时钟开关。包和组件分别有开关，安装后组件默认关闭。
@@ -93,7 +93,8 @@ DSH 会记录会话的模型选择，重开时可能仍为 Persistent。插件�
 - 从 0.5.1 起，Persistent 主请求遇到流内错误 `gateway_concurrency_limit` 时，插件将其标记为 `RATE_LIMIT`，由 DSH 按提供方的重试策略处理。等待计入原任务时限，停止操作可取消等待。若重试次数耗尽或提供方关闭重试，本轮会以错误结束。请等并发空闲后再发送消息，`/astra recover` 仅用于意外中断。
 - 流内错误码为空时，消息开头的 `gateway_concurrency_limit` 也可识别。若网关只留下通用错误说明，插件不会据此追加重试。
 - 从 0.5.5 起，Persistent 主请求遇到明确的 `Upstream HTTP/2 stream failed` 流内错误，且 pi-ai 未提供 HTTP 状态码、仅返回 `PI_AI_ERROR` 时，插件将其标记为 `TRANSPORT`。DSH 按提供方的策略重试当前步骤。若本轮已报错结束，可在原会话发送“继续上轮任务”。
-- 网关返回 HTTP 400 时，只有明确拒绝 `reasoning.effort` 的 `disabled` 值才会附加兼容性提示。插件保留原始错误，不根据回显的请求字段判断。
+- 部分嵌套错误或 SSE 命名事件 `event: error` 的错误码可能在到达插件前丢失。若只剩上述断流文案，即使原因为模型、额度或凭据错误，DSH 也可能按提供方策略重试。
+- 当 HTTP 400 明确拒绝 `reasoning.effort` 的 `disabled` 值时，插件会在原始错误后附加兼容性提示。提示只依据错误参数和诊断文字，忽略请求回显，不会自动切换档位或追加重试。
 - 主会话把稳定的持续模式说明放在请求前部，每次请求末尾只附一条简短的截止时间和 UTC 提示。同一步重试复用原时间提示。动态时间提示不会进入聊天历史。真实的时钟调用和结果照常保留。
 - 提示词引导模型在等待和压缩后核对目标、进展和停止条件，完成前检查还有哪些必要验证。临近固定时限时提醒模型交代进度和未完成项。到期后不会为生成总结额外发起请求。
 - 侧聊和 TUI 的 `/btw` 继承持续档时，请求优先使用提供方配置的有效普通档。子代理、标题和压缩请求继承持续档时优先使用 `medium`。没有 `medium` 时使用可用的标准普通档。上述请求不携带主会话时钟。明确选择的普通档保持原样。
@@ -109,7 +110,7 @@ DSH 会记录会话的模型选择，重开时可能仍为 Persistent。插件�
 
 停用前先在会话切回普通档，然后在插件详情页关闭组件。旧版升级用户请先阅读上面的依赖说明。持续模式依赖 pi-ai 适配器内部注册表，升级到 DSH 0.3.1 或更新版本前需重新验证。
 
-在仓库根目录执行 `node --test packages/task-clock/tests/*.test.mjs`。安装 npm 版 DSH 后还可运行 `node scripts/verify-astra-profile.mjs <DSH包目录>`，例如 `node scripts/verify-astra-profile.mjs "$(npm root -g)/@deepseek-ai/dsh"`。可选的第二个参数是要验证的已安装时钟包目录。检查在临时 profile 中启动两个进程，使用本地 Responses 测试服务，覆盖普通档位、时钟、插话、停止、工具白名单、权限拒绝、辅助调用和跨进程恢复。
+在仓库根目录执行 `node --test packages/task-clock/tests/*.test.mjs`。安装 npm 版 DSH 后还可运行 `node scripts/verify-astra-profile.mjs <DSH包目录>`，例如 `node scripts/verify-astra-profile.mjs "$(npm root -g)/@deepseek-ai/dsh"`。可选的第二个参数是要验证的已安装时钟包目录。检查在临时 profile 中启动两个进程，使用本地 Responses 测试服务，覆盖普通档位、时钟、插话、停止、工具白名单、权限拒绝、辅助调用和跨进程恢复。断流测试还会检查取消、禁用和耗尽重试时的请求次数，以及失败响应里的工具是否被执行。
 
 ## 通用时钟
 

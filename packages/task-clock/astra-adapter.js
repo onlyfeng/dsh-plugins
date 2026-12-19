@@ -61,22 +61,25 @@ function rejectsDisabled({ status, message }) {
   if (typeof message !== 'string') return false
   const prefix = /^(?:\S+ )?API error \(400\):\s*/i
   if (status !== 400 && !(status == null && prefix.test(message))) return false
-  // pi-ai can return a JSON object or a quoted message. Ignore echoed input.
-  let text = message.replace(prefix, '').trim()
-  if (text.startsWith('{') || text.startsWith('400 "')) {
-    try {
-      const body = JSON.parse(text.replace(/^400 /, ''))
-      const error = body.error ?? body
-      const param = error.param ?? body.param
-      if (param != null && param !== 'reasoning.effort') return false
-      text = typeof error === 'string' ? error : error.message
-    } catch { return false }
+  let body = message.replace(prefix, '').trim()
+  if (body.startsWith('{') || body.startsWith('400 "')) {
+    try { body = JSON.parse(body.replace(/^400 /, '')) } catch { return false }
   }
-  if (typeof text !== 'string') return false
-  text = text.replaceAll('\\"', '"')
-  return /^unsupported reasoning[. ]effort\s*:?\s*["']?disabled\b(?![-.]\w)/i.test(text) ||
-    /^invalid value for\s+["']?reasoning[. ]effort["']?\s*:\s*["']?disabled\b(?![-.]\w)/i.test(text) ||
-    /^(?:unsupported value:\s*)?["']?disabled["']?\s+is not supported for\s+["']?reasoning[. ]effort\b(?![-.]\w)/i.test(text)
+  // A string error can be a code or the diagnostic itself. Ignore echoed input.
+  const error = body.error
+  const param = error?.param ?? body.param
+  if (param != null && param !== 'reasoning.effort') return false
+  return rejectsDisabledText(error?.message ?? body.message ?? body, param) || rejectsDisabledText(error, param)
+}
+
+function rejectsDisabledText(detail, param) {
+  if (typeof detail !== 'string') return false
+  const text = detail.trim().replaceAll('\\"', '"')
+  const rejected = /^unsupported reasoning[. ]effort\b\s*:?\s*(.+)/i.exec(text) ??
+    /^invalid value for\s+["']?reasoning[. ]effort["']?\s*:\s*(.+)/i.exec(text) ??
+    (param === 'reasoning.effort' && /^unsupported value:\s*(.+)/i.exec(text))
+  if (rejected) return /^(["']?)disabled\1(?=[.,;:]?(?:\s|$))/i.test(rejected[1])
+  return /^(?:unsupported value:\s*)?(["']?)disabled\1\s+is not supported for\s+["']?reasoning[. ]effort["']?(?=[.,;:]?(?:\s|$))/i.test(text)
 }
 
 // Responses can send an error inside a successful HTTP stream. Only classify

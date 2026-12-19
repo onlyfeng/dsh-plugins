@@ -888,12 +888,20 @@ test('only an explicit disabled-effort 400 gets a hint, with original details an
   const { hooks, adapter, agent, step } = host()
   const req = await step(agent('reject'))
   const rejection = 'Invalid value for "reasoning.effort": "disabled".'
+  const choices = "Unsupported value: 'disabled'. Supported values are: 'low' and 'high'."
   const wrapped = error => 'example API error (400): ' + JSON.stringify(error)
   for (const [status, message, hint] of [[400, 'Unsupported reasoning effort: "disabled"', true],
     [400, 'Invalid value for "reasoning.effort": "disabled"', true],
     [400, '"disabled" is not supported for "reasoning.effort"', true],
     [400, 'example API error (400): ' + JSON.stringify({ message: 'Unsupported reasoning effort: "disabled"' }), true],
     [400, wrapped({ param: 'reasoning.effort', message: rejection }), true],
+    [400, wrapped({ error: 'invalid_request_error', message: rejection, param: 'reasoning.effort' }), true],
+    [400, wrapped({ error: rejection, message: 'Bad Request', param: 'reasoning.effort' }), true],
+    [400, wrapped({ error: rejection, message: 'Bad Request', param: 'input' }), false],
+    [400, wrapped({ error: { param: 'reasoning.effort', message: choices } }), true],
+    [400, wrapped({ message: choices }), false],
+    [400, wrapped({ param: 'tool_choice', message: choices }), false],
+    [400, wrapped({ param: 'reasoning.effort', message: choices.replace('disabled', 'high') }), false],
     [400, rejection.replaceAll('"', '\\"'), true],
     [400, wrapped({ error: { param: null, message: rejection } }), true],
     [400, wrapped({ message: 'Invalid input format.', received: rejection }), false],
@@ -903,6 +911,8 @@ test('only an explicit disabled-effort 400 gets a hint, with original details an
     [400, wrapped({ message: "Unsupported value: 'disabled' is not supported for 'reasoning.effort' with this model." }), true],
     [400, wrapped({ param: 'input', message: rejection }), false],
     [400, wrapped({ message: 'Invalid value for "reasoning.effort": "disabled-legacy".' }), false],
+    [400, wrapped({ message: 'Invalid value for "reasoning.effort": "disabled/legacy".' }), false],
+    [400, wrapped({ message: 'Unsupported reasoning effort: "disabled legacy".' }), false],
     [400, wrapped({ message: '"not-disabled" is not supported for "reasoning.effort"' }), false],
     [400, wrapped({ message: '"disabled" is not supported for "reasoning.effort.default"' }), false],
     [400, wrapped({ message: { detail: rejection } }), false],
@@ -919,7 +929,7 @@ test('only an explicit disabled-effort 400 gets a hint, with original details an
     assert.equal(events[0].wire, 'disabled')
     const error = events[1].reason.failure
     assert.ok(error.message.startsWith(message))
-    assert.equal(error.message.includes('Astra Persistent requires'), hint)
+    assert.equal(error.message.includes('Astra Persistent requires'), hint, message)
     assert.equal(error.status, status)
     assert.equal(failure.message, message)
   }

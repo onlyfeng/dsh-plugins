@@ -34,6 +34,7 @@ const levels = ['low', 'medium', 'high', 'xhigh', 'max']
 const sessionId = randomUUID()
 const requests = []
 const inherited = []
+const failedAttempts = []
 let throttled, disconnected
 
 const server = createServer(async (req, res) => {
@@ -55,12 +56,16 @@ const server = createServer(async (req, res) => {
     res.end('data: ' + JSON.stringify(failed) + '\n\n')
     return
   }
-  // Start reasoning after both tools have run, then fail inside the HTTP 200 stream.
-  if (http2 && i === 2 && !disconnected) {
-    disconnected = request
+  // A tool emitted before the stream fails must never run, even on the final attempt.
+  if (request.routeHeader === 'retry' || (http2 && i === 2 && !disconnected)) {
+    if (request.routeHeader === 'retry') failedAttempts.push(request)
+    else disconnected = request
+    const tool = { type: 'function_call', id: 'fc_failed', call_id: 'call_failed', name: 'clock_curr_time', arguments: '{}' }
     const frames = [
       { type: 'response.created', response: { id: 'resp_disconnected' } },
       { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_1', summary: [] } },
+      { type: 'response.output_item.added', output_index: 1, item: tool },
+      { type: 'response.output_item.done', output_index: 1, item: tool },
       { type: 'error', error: { message: 'Upstream HTTP/2 stream failed' } },
     ]
     res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -99,12 +104,15 @@ async function launch(recover) {
   const endpoint = { api: 'openai-responses', apiKeyEnv: 'DSH_PROBE_KEY', baseURL: 'http://127.0.0.1:' + server.address().port + '/v1',
     headers: { 'x-astra-fixture': 'preserved' } }
   const entry = { id: model, contextWindow: 272000, maxTokens: 128000, reasoningEfforts: Object.fromEntries(levels.map(key => [key, key])) }
+  const failing = maxRetries => ({ ...endpoint, headers: { 'x-astra-fixture': 'retry' },
+    retryPolicy: { mode: 'normal', maxRetries }, models: [entry] })
   const patch = [
     { id: 'session-title-llm', disabled: true },
     { id: 'llm-pi-ai', ...(recover ? { inject: ['astraClockReady'] } : {}), config: { providers: {
       openai: { apiKeyEnv: endpoint.apiKeyEnv, baseURL: endpoint.baseURL, headers: { 'x-astra-fixture': 'inherited' } },
       example: { ...endpoint, models: [entry, { ...entry, id: 'other' }, { ...entry, id: model + '-fast' }] },
-      second: { ...endpoint, models: [entry] },
+      second: failing(1),
+      noRetry: failing(0),
       partial: { ...endpoint, reasoning: 'high', models: [{ ...entry, reasoningEfforts: { low: 'low', high: 'high' } }] },
       incompatible: { ...endpoint, api: 'openai-completions', models: [entry] },
       legacy: { ...endpoint, models: [{ ...entry, reasoningEfforts: { medium: 'disabled' } }], reasoning: 'medium' },
@@ -194,7 +202,12 @@ try {
     assert.equal(throttled.body.reasoning.effort, 'disabled')
     assert.deepEqual(throttled.body.input.at(-1), requests[1].body.input.at(-1))
   }
-  if (http2) assert.deepEqual(disconnected, requests[2])
+  if (http2) {
+    assert.deepEqual(disconnected, requests[2])
+    assert.equal(failedAttempts.length, 4) // Exhaust once, then cancel and disable retries.
+    assert.deepEqual(failedAttempts[0], failedAttempts[1])
+    assert.ok(failedAttempts.every(r => r.body.reasoning.effort === 'disabled'))
+  }
   assert.equal(deadlines[13], deadlines[14])
   assert.notEqual(deadlines[14], deadlines[15])
   assert.equal(new Set(deadlines.slice(20, 23)).size, 1)
@@ -202,7 +215,7 @@ try {
   const recovery = toggle ? deadlines.slice(0, -4) : deadlines
   assert.equal(recovery.at(-3), recovery.at(-2))
   assert.notEqual(recovery.at(-1), recovery.at(-2))
-  const total = requests.length + inherited.length + Number(!!throttled) + Number(!!disconnected)
+  const total = requests.length + inherited.length + failedAttempts.length + Number(!!throttled) + Number(!!disconnected)
   console.log('Astra verified with DSH ' + version + ' across two processes and ' + total + ' local Responses requests.')
 } finally {
   server.closeAllConnections()
