@@ -64,6 +64,35 @@ async function interrupt(ctx, agent, action) {
   }
 }
 
+async function retryCheck(ctx) {
+  for (const mode of ['exhaust', 'cancel', 'off']) {
+    const provider = mode === 'off' ? 'noRetry' : 'second'
+    const handle = await ctx.agents.create({
+      sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...selection, provider },
+    })
+    const { agent } = handle
+    const dispose = ctx.on('session/event', (session, event) => {
+      if (mode === 'cancel' && session === agent.session && event.type === 'llm/retry') {
+        agent.cancel({ kind: 'user' })
+      }
+    }, { global: true })
+    try {
+      const idle = waitIdle(ctx, agent)
+      agent.followup(message(mode))
+      await idle
+      const events = await agent.session.readEvents()
+      const reason = events.findLast(e => e.type === 'turn/end').data.reason
+      const retries = events.filter(e => e.type === 'llm/retry')
+      assert.deepEqual(retries.map(e => e.data.failure.code), mode === 'off' ? [] : ['TRANSPORT'])
+      assert.equal(events.filter(e => e.type === 'llm/retry-started').length, mode === 'exhaust' ? 1 : 0)
+      assert.equal(reason.kind, mode === 'cancel' ? 'aborted' : 'error')
+      if (mode === 'cancel') assert.equal(reason.reason.kind, 'user')
+      else assert.equal(reason.error.code, 'TRANSPORT')
+      assert.ok(!events.some(e => e.type === 'tool/call'))
+    } finally { dispose(); await handle.dispose() }
+  }
+}
+
 async function settingsCheck(ctx) {
   const settings = ctx.get('settings')
   const enabled = async (provider, model = route.model) =>
@@ -126,6 +155,7 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
       await run(ctx, handle.agent, 'inherited ordinary')
     } finally { await handle.dispose() }
   } else if (exerciseSettings) console.log('No inherited Astra catalog entry')
+  if (exerciseSettings && http2) await retryCheck(ctx)
   if (exerciseSettings) await settingsCheck(ctx)
   const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
   assert.deepEqual(info.reasoning.efforts.map(level => level.id), [...levels, 'persistent'])
@@ -204,6 +234,7 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
       assert.equal(events.filter(event => event.type === 'llm/retry-started').length, codes.length)
     }
     const results = events.filter(event => event.type === 'tool/result').map(event => event.data.message)
+    assert.deepEqual(events.filter(e => e.type === 'tool/call').map(e => e.data.name), ['clock_curr_time', 'clock_sleep'])
     assert.equal(results.length, 2)
     const [now, wait] = results.map(m => JSON.parse(m.content[0].text))
     assert.equal(wait.reason, 'elapsed')
