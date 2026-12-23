@@ -117,13 +117,15 @@ function streamFailureCode(failure) {
 // A lazy stream can be created but never read, or abandoned mid-attempt.
 // Keep the candidate on its original step only after normal completion.
 async function* trackOrdinary(stream, onComplete) {
-  let seen = false, failed = false
+  let completed = false, failed = false
   for await (const chunk of stream) {
-    seen = true
-    if (chunk.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) failed = true
+    if (chunk.type === 'finish') {
+      if (['stop', 'tool-calls', 'max-tokens'].includes(chunk.reason?.kind)) completed = true
+      else failed = true
+    }
     yield chunk
   }
-  if (seen && !failed) onComplete()
+  if (completed && !failed) onComplete()
 }
 
 function bindProjection(start, projection) {
@@ -142,7 +144,8 @@ function bindProjection(start, projection) {
   }
 }
 
-async function* persistentStream(stream, stable = false) {
+async function* persistentStream(begin) {
+  const { stream, stable } = begin()
   for await (const chunk of stream) {
     const reason = chunk.type === 'finish' && chunk.reason
     const failure = reason?.kind === 'error' && reason.failure
@@ -266,13 +269,20 @@ export function decorate(base, config, runtime) {
       return planned.onComplete ? trackOrdinary(stream, planned.onComplete) : stream
     }
     // A prepared endpoint stays frozen, but its borrowed level must still exist.
-    const current = runtime.choices(request)
-    if (!efforts.available || !current?.available || current.base !== efforts.base) {
-      throw new Error('Astra Persistent effort changed. Select an available effort and retry.')
+    function checkEffort() {
+      const current = runtime.choices(request)
+      if (!efforts.available || !current?.available || current.base !== efforts.base) {
+        throw new Error('Astra Persistent effort changed. Select an available effort and retry.')
+      }
     }
-    const start = () => local.stream({ ...planned.request, reasoningEffort: efforts.base })
-    const projected = efforts.configurationUpdate ? bindProjection(start, planned.projection) : start()
-    return persistentStream(projected, planned.projection?.configurationUpdate === true)
+    checkEffort()
+    return persistentStream(() => {
+      checkEffort()
+      const { request, projection } = planned.project()
+      const start = () => local.stream({ ...request, reasoningEffort: efforts.base })
+      const stream = efforts.configurationUpdate ? bindProjection(start, projection) : start()
+      return { stream, stable: projection.configurationUpdate }
+    })
   }
 
   const proxy = new Proxy(base, {

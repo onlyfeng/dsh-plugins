@@ -54,6 +54,7 @@ function withoutClockTools(request, clocks, step) {
   // orphaned change, establishes that we can remove this name from history.
   const parent = step?.active && step.time && step.signal === request.signal && !step.signal.aborted
   const names = clocks.filter(clock => {
+    if (parent && !step.clocks.includes(clock)) return false
     const tool = request.tools?.find(item => item.name === clock.name)
     if (tool?.description != null) return tool.description === clock.description
     return parent
@@ -121,14 +122,14 @@ function toggleCommand(config, runtime, previous, llm) {
   }
 }
 
-function instructions(request, [read, sleep]) {
+function instructions(request, [read, sleep], clocks) {
   return [
     'Respect the user’s scope, corrections, shorter limits and stops. Inspect relevant context. Take authorized next steps directly. Respect required approvals and avoid inventing new ones.',
     'Before ending substantial work, consider what “keep going” would mean. Complete any remaining step that materially advances or verifies the goal. Finish early when done.',
     'Across waits and compaction, keep the goal, verified progress, stopping condition and next check in context. Share material findings and limitations. When blocked or nearing a fixed limit, report verified progress, the blocker and remaining work.',
     'The local 24-hour deadline renews on the next step after 12 hours, subject to any fixed limit.',
-    declared(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline.',
-    declared(request, sleep.name) && 'Prefer completion signals. Use ' + sleep.name + ' only for necessary waits. Space checks according to expected progress and back off for slow jobs. New input wakes it. Check the result on wake.',
+    clocks.includes(read) && declared(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline.',
+    clocks.includes(sleep) && declared(request, sleep.name) && 'Prefer completion signals. Use ' + sleep.name + ' only for necessary waits. Space checks according to expected progress and back off for slow jobs. New input wakes it. Check the result on wake.',
     declared(request, 'ask_user_question') && 'When an unresolved decision belongs to the user, use ask_user_question, including at the end of a turn. Follow the dedicated plan approval flow when applicable.',
   ].filter(Boolean).join('\n')
 }
@@ -155,7 +156,16 @@ export function applyAstra(ctx, config) {
   }
   const clock = createClock()
   const tools = createTools(clock, config.toolPrefix ?? 'clock', true)
-  const clockNames = Object.freeze(tools.map(tool => tool.name))
+  // A nearer agent scope can shadow even an identical schema. The host
+  // captures the executable definitions before projecting them to JSON.
+  const assemblies = new WeakMap()
+  ctx.systemPrompt.tools(({ signal, scope, toolStep }) => {
+    if (signal && toolStep && toolStep.agent === scope) {
+      const entries = toolStep.declarations
+      assemblies.set(signal, tools.filter(clock => !entries.some(item => item.name === clock.name && item !== clock)))
+    }
+    return { schemas: [] }
+  })
   const enabled = agent => {
     if (!primary(agent)) return false
     const selection = agent.model.current()
@@ -225,6 +235,7 @@ export function applyAstra(ctx, config) {
     const token = Symbol()
     signalSteps.set(signal, token)
     steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, userID, modelSelection, token,
+      clocks: assemblies.get(signal) ?? tools, issued: 0, accepted: 0,
       duration, expiresAt: restored !== undefined ? saved.expiresAt : limits.get(signal) })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
@@ -239,10 +250,16 @@ export function applyAstra(ctx, config) {
     if (event.type === 'model/selection' && event.data.reasoningEffort !== persistent) {
       previous.get(session)?.delete(routeKey(event.data))
     }
-    if (!['step/start', 'step/end', 'turn/end', 'assistant/message', 'llm/retry', 'llm/retry-started'].includes(event.type)) return
+    if (!['step/start', 'step/end', 'turn/end', 'assistant/message', 'assistant/attempt', 'llm/retry', 'llm/retry-started'].includes(event.type)) return
     const step = steps.get(session.id)
     if (step?.agent.session !== session || step.turn !== event.data.turn) return
-    if (event.type === 'assistant/message') {
+    if (event.type === 'step/end' && event.data.step === step.step) step.started = false
+    if (event.type === 'assistant/attempt' && event.data.step === step.step) {
+      // Middleware can reject even a completed adapter stream. A retry may
+      // be answered by middleware without ever reaching this adapter again.
+      step.ordinary = undefined
+      step.accepted = step.issued
+    } else if (event.type === 'assistant/message') {
       // Only a committed response proves the effective effort. Selections,
       // failed attempts and interrupted partial messages are not baselines.
       if (step.ordinary && event.data.step === step.step && !event.data.interrupted) {
@@ -328,11 +345,31 @@ export function applyAstra(ctx, config) {
             (selectedEffort !== undefined && selectedEffort !== request.reasoningEffort)) return { request }
         messageSteps.set(request.messages, step.token)
         const ordinary = { key: routeKey(request), route: efforts.route, reasoningEffort: request.reasoningEffort }
-        return { request, onComplete() { step.ordinary = ordinary } }
+        const order = ++step.issued
+        return { request, onComplete() {
+          if (!step.started || step.signal.aborted || order <= step.accepted) return
+          step.accepted = order
+          step.ordinary = ordinary
+        } }
       }
-      if (!runtime.live || !step.active || !step.time) throw new Error('Astra Persistent has no active task clock')
-      if (limitReached(step.expiresAt)) throw new Error(expired)
-      const guidance = instructions(request, tools)
+      function checkStep() {
+        if (!runtime.live || !step.active || !step.started || !step.time || step.signal.aborted || find(step.agent) !== step ||
+            (preparedStep !== undefined && preparedStep !== step.token)) {
+          throw new Error('Astra Persistent has no active task clock for this step')
+        }
+        if (limitReached(step.expiresAt)) throw new Error(expired)
+      }
+      checkStep()
+      // Choose the turn's projection on the first read of the stream.
+      return { persistent: true, project() {
+        checkStep()
+        return runtime.project(request, efforts, step)
+      } }
+    },
+    project(request, efforts, step) {
+      const clocks = step.clocks.filter(clock => !request.tools?.some(tool =>
+        tool.name === clock.name && tool.description != null && tool.description !== clock.description))
+      const guidance = instructions(request, tools, clocks)
       const previousProjection = projections.get(request.signal)
       const retained = previousProjection?.turn === step.turn ? previousProjection : undefined
       const completed = baselines.get(step.agent.session)?.get(routeKey(request))
@@ -352,19 +389,19 @@ export function applyAstra(ctx, config) {
       projections.set(request.signal, projected.state)
       if (!projected.state.configurationUpdate) {
         const system = [request.system, guidance].filter(Boolean).join('\n\n')
-        return { persistent: true, projection: Object.freeze({ configurationUpdate: false }),
+        return { projection: Object.freeze({ configurationUpdate: false }),
           request: { ...request, system, messages: projected.messages } }
       }
       const projection = Object.freeze({
         configurationUpdate: true,
         baseline: projected.state.baseline,
-        clockNames,
-        tools: Object.freeze(tools.filter(tool => request.tools?.some(item => item.name === tool.name && !item.deferLoading))
+        clockNames: Object.freeze(clocks.map(tool => tool.name)),
+        tools: Object.freeze(clocks.filter(tool => request.tools?.some(item => item.name === tool.name && !item.deferLoading))
           .map(tool => tool.name)),
-        deferredTools: Object.freeze(tools.filter(tool => request.tools?.some(item => item.name === tool.name && item.deferLoading) &&
+        deferredTools: Object.freeze(clocks.filter(tool => request.tools?.some(item => item.name === tool.name && item.deferLoading) &&
           declared(request, tool.name)).map(tool => tool.name)),
       })
-      return { persistent: true, projection, request: { ...request, messages: projected.messages } }
+      return { projection, request: { ...request, messages: projected.messages } }
     },
   }
   // DSH checks conflicts and validates allow lists against the unscoped

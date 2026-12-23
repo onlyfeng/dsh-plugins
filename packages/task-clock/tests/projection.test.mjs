@@ -213,6 +213,28 @@ test('native initial declarations keep the ordinary prefix and move only visible
   assert.doesNotMatch(JSON.stringify(result), /clock_sleep/)
 })
 
+test('native history requires its own final disabled switch and stays ahead of the new turn', () => {
+  const projected = project([message('work')], { time: iso(start), deadline: iso(start + 1000) })
+  const plan = { configurationUpdate: true, baseline: 'high', clockNames, tools: clockNames }
+  const change = effort => ({ type: 'configuration_update', reasoning: { effort } })
+  for (const ending of [undefined, 'medium', 'disabled']) {
+    const body = payload(projected, { reasoning: { effort: 'medium' } })
+    const previous = [change('high'), { role: 'assistant', content: 'prior turn' }]
+    body.input.unshift(...previous)
+    if (ending) body.input.push(change(ending))
+    const original = structuredClone(body)
+    if (ending !== 'disabled') {
+      assert.throws(() => applyConfigurationUpdate(body, plan, true), /conflicting configuration updates/)
+      assert.deepEqual(body, original)
+    } else {
+      const result = applyConfigurationUpdate(body, plan, true)
+      assert.equal(result.reasoning.effort, 'medium')
+      assert.deepEqual(result.input.slice(0, 3), [...previous, change('disabled')])
+      assert.equal(result.input.filter(item => item.type === 'configuration_update').length, 2)
+    }
+  }
+})
+
 test('unexpected payloads never turn an anchored request into an unannounced protocol change', () => {
   const projected = project([message('work')], { time: iso(start), deadline: iso(start + 1000) })
   const plan = { configurationUpdate: true, baseline: 'high', clockNames, tools: clockNames }

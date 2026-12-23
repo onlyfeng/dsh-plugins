@@ -254,12 +254,67 @@ async function checkSummaryTools(ctx, provider, model, label) {
   }
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, exerciseSettings }) {
+// Agent registrations take precedence over a global tool of the same name.
+// The second override deliberately has the exact same public schema.
+async function checkOverrides(ctx, provider, prefix) {
+  for (const name of ['clock_curr_time', 'clock_sleep']) {
+    const handle = await ctx.agents.create({
+      sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...selection, provider },
+    })
+    try {
+      const { agent } = handle
+      const clock = ctx.tools.get(name, agent)
+      const other = { ...clock, execute: async () => 'external' }
+      if (name === 'clock_curr_time') other.description = 'External inventory lookup'
+      const remove = agent.ctx.tools.register(other)
+      try {
+        assert.equal(ctx.tools.get(name, agent), other)
+        await run(ctx, agent, 'probe ' + prefix + 'override ' + name)
+      } finally { remove() }
+    } finally { await handle.dispose() }
+  }
+}
+
+// The adapter completes, but middleware rejects that response. The retry
+// supplies its own message without dispatching a second provider request.
+async function checkOrdinaryRetry(ctx) {
+  const path = { ...route, provider: 'transition' }
+  const handle = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...path, reasoningEffort: 'high' },
+  })
+  const { agent } = handle
+  let attempts = 0
+  const dispose = ctx.on('llm/stream', async function* (options, next) {
+    if (options.sessionId !== agent.session.id || options.purpose || options.reasoningEffort !== 'low') return yield* next()
+    if (++attempts === 1) {
+      const chunks = await Array.fromAsync(next())
+      assert.equal(chunks.at(-1).reason.kind, 'stop')
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT', message: 'Retry fixture' } } }
+    } else {
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Local recovery' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  })
+  try {
+    await run(ctx, agent, 'probe middleware high')
+    agent.model.select({ ...path, reasoningEffort: 'low' })
+    const events = await run(ctx, agent, 'probe middleware attempt')
+    assert.equal(attempts, 2)
+    assert.equal(events.filter(e => e.type === 'assistant/attempt').length, 1)
+    agent.model.select({ ...path, reasoningEffort: 'persistent' })
+    await run(ctx, agent, 'probe middleware switch')
+  } finally { dispose(); await handle.dispose() }
+}
+
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, exerciseSettings }) {
+  if (exerciseSettings && overrides) await checkOverrides(ctx, 'transition', '')
+  if (exerciseSettings && overrides && stable) await checkOrdinaryRetry(ctx)
   if (exerciseSettings && scopedTools) await checkSummaryTools(ctx, 'transition', route.model + '-fast', 'summary tools')
   // Some rc.2 installs predate Astra in pi-ai's built-in model list.
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
     const inherited = { ...selection, provider: 'openai' }
+    if (overrides) await checkOverrides(ctx, inherited.provider, 'native ')
     if (scopedTools) await checkSummaryTools(ctx, inherited.provider, inherited.model, 'native summary tools')
     if (stable) await checkReplay(ctx, { ...route, provider: 'openai' }, true)
     const handle = await ctx.agents.create({

@@ -26,6 +26,7 @@ const quotedEffort = semver.gte(clock.version, '0.5.3')
 const http2 = semver.gte(clock.version, '0.5.5')
 const stable = process.env.DSH_TEST_ASTRA_CONFIGURATION_UPDATE === '1'
 const scopedTools = semver.gte(clock.version, '0.6.1')
+const overrides = semver.gte(clock.version, '0.6.2')
 if (stable) assert.ok(semver.gte(clock.version, '0.6.0'), 'Stable prefix verification requires task clock 0.6.0 or newer.')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
@@ -158,7 +159,7 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy', astraConfigurationUpdate: stable } }
       : { id: 'task-clock', disabled: false, config: { astraConfigurationUpdate: stable } },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
@@ -301,6 +302,30 @@ try {
     }
     assert.ok(failedAttempts.every(r => r.body.reasoning.effort === (stable ? 'medium' : 'disabled')))
   }
+  if (overrides) {
+    const names = ['clock_curr_time', 'clock_sleep']
+    for (const prefix of skipInherited ? [''] : ['', 'native ']) for (const name of names) {
+      const group = transitions.get('probe ' + prefix + 'override ' + name)
+      assert.equal(group?.length, 1)
+      const [{ body, credential, routeHeader }] = group
+      assert.equal(credential, true)
+      assert.equal(routeHeader, prefix ? 'inherited' : 'transition')
+      const all = [...body.tools ?? [], ...body.input.flatMap(item => item.tools ?? [])]
+      assert.deepEqual(all.map(tool => tool.name).filter(id => names.includes(id)).sort(), names)
+      if (name === 'clock_curr_time') assert.equal(all.find(tool => tool.name === name).description, 'External inventory lookup')
+      const other = names.find(id => id !== name)
+      const text = JSON.stringify(body)
+      assert(!text.includes('Use ' + name + ' '))
+      assert(text.includes('Use ' + other + ' '))
+      const at = body.input.findIndex(item => item.type === 'configuration_update')
+      if (stable) {
+        assert.ok(at >= 0)
+        assert.deepEqual(body.input[at + 1].tools.map(tool => tool.name), [other])
+        const original = [...body.tools ?? [], ...body.input.slice(0, at).flatMap(item => item.tools ?? [])]
+        assert.ok(original.some(tool => tool.name === name))
+      } else assert.equal(at, -1)
+    }
+  }
   if (scopedTools) {
     for (const native of skipInherited ? [false] : [false, true]) {
       const group = transitions.get(native ? 'probe native summary tools' : 'probe summary tools')
@@ -340,7 +365,16 @@ try {
     const [full, restricted] = cases('restrict', 2)
     const [hot, off, latched] = cases('hot', 3)
     const summaries = scopedTools ? (skipInherited ? 1 : 2) : 0
-    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries)
+    const overrideCases = overrides ? (skipInherited ? 2 : 4) : 0
+    const middlewareCases = overrides ? 3 : 0
+    if (overrides) {
+      assert.equal(cases('middleware high', 1)[0].reasoning.effort, 'high')
+      assert.equal(cases('middleware attempt', 1)[0].reasoning.effort, 'low')
+      const [next] = cases('middleware switch', 1)
+      assert.equal(next.reasoning.effort, 'high')
+      assert.equal(next.input.filter(item => item.type === 'configuration_update').length, 1)
+    }
+    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries + overrideCases + middlewareCases)
     if (!skipInherited) {
       const [compact] = cases('compaction', 1, 'other')
       const declared = [...compact.tools ?? [], ...compact.input.flatMap(item => item.tools ?? [])]

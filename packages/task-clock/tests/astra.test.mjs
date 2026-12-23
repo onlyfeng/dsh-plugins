@@ -66,6 +66,7 @@ class PiAiAdapter {
     }
     yield { request, wire: entry.thinkingLevelMap[request.reasoningEffort], baseURL: profile.baseURL }
     if (request.failure) yield { type: 'finish', reason: { kind: 'error', failure: request.failure } }
+    else if (!request.truncated) yield { type: 'finish', reason: { kind: request.finish ?? 'stop' } }
   }
 }
 
@@ -90,6 +91,7 @@ function host(input = config) {
     logger: { warn: message => assert.fail(message) },
     effect(setup) { hooks.dispose = setup() },
     tools: { include(obj) { hooks.tools = obj }, guard(fn) { hooks.guard = fn } },
+    systemPrompt: { tools(fn) { hooks.assemble = fn } },
     commands: { register(obj) { hooks[obj.name === 'astra' ? 'command' : obj.name] = obj } },
     inject(deps, fn) { fn(deps.includes('piAiProviders') ? child : ctx) },
     on(key, fn) { hooks[key] = fn },
@@ -116,6 +118,8 @@ function host(input = config) {
   async function step(subject, selection = active, at = 0, controller = new AbortController(), step = 1, inputMessages) {
     const user = { id: 'start', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'user' }] }
     const input = { agent: subject, modelSelection: selection, signal: controller.signal, turn: 1, step }
+    const declarations = subject.declarations ?? hooks.tools.getAll(subject)
+    hooks.assemble?.({ signal: controller.signal, scope: subject, toolStep: { agent: subject, declarations } })
     const decision = { kind: 'enter', messages: inputMessages ?? (step === 1 ? [user] : []) }
     const admitted = await hooks['agent/pre-step'](input, () => decision)
     if (admitted.messages !== decision.messages) {
@@ -127,7 +131,7 @@ function host(input = config) {
     hooks['session/event'](subject.session, { type: 'step/start', time: at, data: { turn: 1, step } })
     return {
       ...selection, sessionId: subject.session.id, signal: controller.signal,
-      tools: hooks.tools.getAll(subject).map(({ name }) => ({ name })),
+      tools: declarations.map(({ name, description, parameters }) => ({ name, description, parameters })),
       system: 'original', messages: [user],
     }
   }
@@ -789,6 +793,97 @@ test('previous steps and abandoned ordinary streams cannot replace a completed e
   }
 })
 
+test('agent-local tools keep their ordinary declaration and never receive clock guidance', async () => {
+  for (const astraConfigurationUpdate of [false, true]) for (const toolPrefix of ['clock', 'custom']) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate, toolPrefix })
+    for (const variant of ['scope', 'description', 'both', 'deferred']) {
+      const subject = agent(variant)
+      const [read, sleep] = hooks.tools.getAll(subject)
+      const external = { ...read, execute: async () => 'external' }
+      if (variant === 'scope') subject.declarations = [external, sleep]
+      if (variant === 'both') subject.declarations = [external, { ...sleep }]
+      const request = await step(subject)
+      if (variant === 'description' || variant === 'deferred') request.tools[0].description = 'External inventory lookup'
+      if (variant === 'deferred') {
+        request.tools[0].deferLoading = true
+        request.messages.push({ role: 'developer', content: [{ type: 'tool-addition', toolName: read.name }] })
+      }
+      const before = structuredClone({ tools: request.tools, messages: request.messages })
+      for (const source of [adapter, await adapter.prepareCall(request.provider, request.model, request.signal)]) {
+        const [out] = await Array.fromAsync(source.stream(request))
+        const text = out.request.system + tail(out)
+        assert(!text.includes('Use ' + read.name), variant)
+        assert.equal(text.includes('Use ' + sleep.name), variant !== 'both')
+        const [result] = await Array.fromAsync(source.stream({ ...request, finalPayload: true }))
+        const nested = result.body.input.flatMap(item => item.tools ?? []).map(tool => tool.name)
+        assert.deepEqual(nested, astraConfigurationUpdate && variant !== 'both' ? [sleep.name] : [])
+        assert.deepEqual((result.body.tools ?? []).map(tool => tool.name),
+          request.tools.filter(tool => !tool.deferLoading && !nested.includes(tool.name)).map(tool => tool.name))
+        const [summary] = await Array.fromAsync(source.stream({ ...request, purpose: 'compaction' }))
+        assert.deepEqual(summary.request.tools, variant === 'both' ? request.tools : [request.tools[0]])
+        assert.deepEqual(summary.request.messages, request.messages)
+      }
+      assert.deepEqual({ tools: request.tools, messages: request.messages }, before)
+    }
+    hooks.dispose()
+  }
+})
+
+test('constructing a Persistent stream does not commit a prefix or latch a fallback', async () => {
+  for (const prepared of [false, true]) for (const first of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const subject = agent('lazy')
+    const request = { ...await step(subject), finalPayload: true }
+    const source = prepared ? await adapter.prepareCall(request.provider, request.model, request.signal) : adapter
+    if (first) await Array.fromAsync(source.stream(request))
+    const unused = source.stream({ ...request, messages: [] })
+    await unused[Symbol.asyncIterator]().return()
+    const [valid] = await Array.fromAsync(source.stream(request))
+    assert.equal(valid.body.input[0].type, 'configuration_update')
+    const late = source.stream(request)
+    const [changed] = await Array.fromAsync(source.stream({ ...request, tools: [] }))
+    assert.equal(changed.body.reasoning.effort, 'disabled')
+    const [after] = await Array.fromAsync(late)
+    assert.equal(after.body.reasoning.effort, 'disabled')
+    const pending = source.stream(request)
+    if (first) hooks['agent/status']({ agent: subject, status: 'idle' })
+    else hooks['session/event'](subject.session, { type: 'step/end', data: { turn: 1, step: 1 } })
+    await assert.rejects(Array.fromAsync(pending), /active|step/)
+    hooks.dispose()
+  }
+})
+
+test('only a finished ordinary stream from the committed attempt can set the baseline', async () => {
+  for (const variant of ['truncated', 'aborted', 'failed', 'rejected', 'late', 'succeeded', 'tool-calls', 'max-tokens']) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const implicit = { provider: normal.provider, model: normal.model }
+    const subject = agent(variant, implicit)
+    const request = await step(subject, implicit)
+    const send = patch => adapter.stream({ ...request, reasoningEffort: 'low', ...patch })
+    const event = type => hooks['session/event'](subject.session, { type, data: { turn: 1, step: 1 } })
+    const late = send({ reasoningEffort: 'max' })
+    if (variant === 'late') await late.next()
+    await Array.fromAsync(send({ reasoningEffort: 'high' }))
+    if (variant === 'late') await Array.fromAsync(late)
+    if (variant === 'truncated') await Array.fromAsync(send({ truncated: true }))
+    if (variant === 'aborted') await Array.fromAsync(send({ finish: 'aborted' }))
+    if (variant === 'failed') await Array.fromAsync(send({ failure: { status: 503 } }))
+    if (variant === 'rejected' || variant === 'succeeded') {
+      event('assistant/attempt')
+      event('llm/retry')
+      if (variant === 'succeeded') await Array.fromAsync(send({}))
+    }
+    if (variant === 'tool-calls' || variant === 'max-tokens') await Array.fromAsync(send({ finish: variant }))
+    event('assistant/message')
+    hooks['agent/status']({ agent: subject, status: 'idle' })
+    subject.model.select(active)
+    const { body } = await call(adapter, { ...await step(subject), finalPayload: true })
+    const expected = ['succeeded', 'tool-calls', 'max-tokens'].includes(variant) ? 'low' : variant === 'rejected' ? 'medium' : 'high'
+    assert.equal(body.reasoning.effort, expected, variant)
+    hooks.dispose()
+  }
+})
+
 test('stable configuration mode anchors eligible turns and freezes prepared calls across mode changes', async () => {
   assert.equal(settings(Config({})).astraConfigurationUpdate, false)
   const stable = { ...config, astraConfigurationUpdate: true }
@@ -1080,8 +1175,10 @@ test('limits survive settings edits, switches and steers and guard dispatch, ret
   const retry = await enter(3, active, [input])
   assert.equal(retry.messages[0], input)
   assert.ok(tail(await call(adapter, retry)).includes(deadline))
+  const pending = adapter.stream(retry)
   assert.equal(hooks.guard({ agent: subject, toolStep: {} }), undefined)
   t.mock.timers.tick(500)
+  await assert.rejects(Array.fromAsync(pending), /固定时限/)
   await assert.rejects(call(adapter, retry), /固定时限/)
   assert.match(hooks.guard({ agent: subject, toolStep: {} }), /固定时限/)
   assert.equal(hooks.guard({ agent: subject }), undefined)
