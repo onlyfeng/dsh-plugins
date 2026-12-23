@@ -234,11 +234,33 @@ async function settingsCheck(ctx) {
   assert.deepEqual(await modes(), [true, false, false, false, false])
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, exerciseSettings }) {
+// Model a summary of another tool registry's history. An external tool can
+// reuse a clock name, while the other clock still belongs to this plugin.
+async function checkSummaryTools(ctx, provider, model, label) {
+  const parameters = { type: 'object', properties: {}, additionalProperties: false }
+  const base = { name: 'read_file', description: 'Read a file', parameters }
+  const external = { name: 'clock_curr_time', description: 'external', parameters }
+  const { name, description } = ctx.tools.get('clock_sleep')
+  const additions = [external, { name, description, parameters }]
+  const update = { role: 'developer', id: randomUUID(), source: { kind: 'tool-registry' },
+    content: additions.map(tool => ({ type: 'tool-addition', toolName: tool.name })) }
+  const stream = ctx.llm.stream({
+    provider, model, sessionId: randomUUID(), purpose: 'compaction', reasoningEffort: 'high',
+    messages: [message('summary source'), update, message('probe ' + label)],
+    tools: [base, ...additions], toolHistory: { tools: [base], updates: [{ messageId: update.id, additions }] },
+  })
+  for await (const chunk of stream) {
+    if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop', JSON.stringify(chunk.reason))
+  }
+}
+
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, exerciseSettings }) {
+  if (exerciseSettings && scopedTools) await checkSummaryTools(ctx, 'transition', route.model + '-fast', 'summary tools')
   // Some rc.2 installs predate Astra in pi-ai's built-in model list.
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
     const inherited = { ...selection, provider: 'openai' }
+    if (scopedTools) await checkSummaryTools(ctx, inherited.provider, inherited.model, 'native summary tools')
     if (stable) await checkReplay(ctx, { ...route, provider: 'openai' }, true)
     const handle = await ctx.agents.create({
       sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: inherited,

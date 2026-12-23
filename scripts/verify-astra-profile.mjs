@@ -25,6 +25,7 @@ const staleExit = semver.gte(clock.version, '0.5.2')
 const quotedEffort = semver.gte(clock.version, '0.5.3')
 const http2 = semver.gte(clock.version, '0.5.5')
 const stable = process.env.DSH_TEST_ASTRA_CONFIGURATION_UPDATE === '1'
+const scopedTools = semver.gte(clock.version, '0.6.1')
 if (stable) assert.ok(semver.gte(clock.version, '0.6.0'), 'Stable prefix verification requires task clock 0.6.0 or newer.')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
@@ -70,7 +71,7 @@ const server = createServer(async (req, res) => {
   // Route new transition cases by the initiating input, independently of
   // the older version-gated sequence and of the number of tool steps.
   let scenario, attempt
-  if (request.routeHeader === 'transition' || (stable && list === inherited)) {
+  if (request.routeHeader === 'transition' || ((stable || scopedTools) && list === inherited)) {
     scenario = request.body.input.filter(item => item.role === 'user').flatMap(item => item.content)
       .findLast(part => part.text?.startsWith('probe '))?.text
   }
@@ -146,7 +147,8 @@ async function launch(recover) {
     { id: 'llm-pi-ai', ...(recover ? { inject: ['astraClockReady'] } : {}), config: { providers: {
       openai: { apiKeyEnv: endpoint.apiKeyEnv, baseURL: endpoint.baseURL, headers: { 'x-astra-fixture': 'inherited' } },
       example: { ...endpoint, models: [entry, { ...entry, id: 'other' }, { ...entry, id: model + '-fast' }] },
-      transition: { ...endpoint, headers: { 'x-astra-fixture': 'transition' }, models: [entry, { ...entry, id: 'other' }] },
+      transition: { ...endpoint, headers: { 'x-astra-fixture': 'transition' },
+        models: [entry, { ...entry, id: 'other' }, { ...entry, id: model + '-fast' }] },
       second: failing(1),
       noRetry: failing(0),
       partial: { ...endpoint, reasoning: 'high', models: [{ ...entry, reasoningEfforts: { low: 'low', high: 'high' } }] },
@@ -156,7 +158,7 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy', astraConfigurationUpdate: stable } }
       : { id: 'task-clock', disabled: false, config: { astraConfigurationUpdate: stable } },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
@@ -299,6 +301,25 @@ try {
     }
     assert.ok(failedAttempts.every(r => r.body.reasoning.effort === (stable ? 'medium' : 'disabled')))
   }
+  if (scopedTools) {
+    for (const native of skipInherited ? [false] : [false, true]) {
+      const group = transitions.get(native ? 'probe native summary tools' : 'probe summary tools')
+      assert.equal(group?.length, 1)
+      const [{ body, credential, path, routeHeader }] = group
+      assert.equal(credential, true)
+      assert.equal(path, '/v1/responses')
+      assert.equal(routeHeader, native ? 'inherited' : 'transition')
+      assert.equal(body.model, native ? model : model + '-fast')
+      const tools = [...body.tools ?? [], ...body.input.flatMap(item => item.tools ?? [])]
+      assert.deepEqual(tools.map(tool => tool.name).sort(), ['clock_curr_time', 'read_file'])
+      assert.equal(tools.find(tool => tool.name === 'clock_curr_time').description, 'external')
+      if (native) {
+        const activation = body.input.findIndex(item => item.tools?.some(tool => tool.name === 'clock_curr_time'))
+        const firstUser = body.input.findIndex(item => item.role === 'user')
+        assert.ok(firstUser >= 0 && activation > firstUser && activation < body.input.findLastIndex(item => item.role === 'user'))
+      }
+    }
+  }
   if (stable) {
     const cases = (name, count, expectedModel = model) => {
       const group = transitions.get('probe ' + name)
@@ -318,7 +339,8 @@ try {
     const [rejected] = cases('rejected', 1)
     const [full, restricted] = cases('restrict', 2)
     const [hot, off, latched] = cases('hot', 3)
-    assert.equal(transitions.size, skipInherited ? 9 : 13)
+    const summaries = scopedTools ? (skipInherited ? 1 : 2) : 0
+    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries)
     if (!skipInherited) {
       const [compact] = cases('compaction', 1, 'other')
       const declared = [...compact.tools ?? [], ...compact.input.flatMap(item => item.tools ?? [])]

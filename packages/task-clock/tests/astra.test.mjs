@@ -713,6 +713,82 @@ test('cross-model compaction drops only the clock definitions carried over from 
   }
 })
 
+test('automatic compaction distinguishes an external Astra tool from a parent clock update', async () => {
+  for (const astraConfigurationUpdate of [false, true]) {
+    const { hooks, routes, adapter, agent, step } = host({ ...config, astraClock: 'auto', astraConfigurationUpdate })
+    const pi = routes.get(config.provider).piProvider
+    const [entry] = pi.getModels()
+    const fast = entry.id + '-fast'
+    pi.getModels = () => [entry, { ...entry, id: fast }, { ...entry, id: 'summary' }]
+    const subject = agent('summary')
+    const controller = new AbortController()
+    const parent = await step(subject, active, 0, controller)
+    const [read, sleep] = hooks.tools.getAll(subject)
+    const foreign = { name: read.name, description: 'external', deferLoading: true }
+    const own = { name: sleep.name, description: sleep.description, deferLoading: true }
+    const addition = toolName => ({ type: 'tool-addition', toolName })
+    const update = { role: 'developer', content: [addition(read.name), addition(sleep.name)] }
+    const history = { role: 'assistant', content: [{ type: 'tool-call', name: sleep.name }] }
+    for (const model of [fast, 'summary']) {
+      const request = { ...parent, model, purpose: 'compaction', reasoningEffort: 'high',
+        tools: [foreign, own], messages: [update, history] }
+      const original = structuredClone({ messages: request.messages, tools: request.tools })
+      for (const source of [adapter, await adapter.prepareCall(request.provider, model, request.signal)]) {
+        const send = async input => (await Array.fromAsync(source.stream(input)))[0].request
+        const result = await send(request)
+        assert.deepEqual(result.tools, [foreign])
+        assert.deepEqual(result.messages, [{ ...update, content: [addition(read.name)] }, history])
+        assert.equal(result.reasoningEffort, 'high')
+        const missing = { ...request, tools: [] }
+        assert.deepEqual((await send(missing)).messages, [history])
+        for (const change of [{ sessionId: 'another' }, { signal: new AbortController().signal }]) {
+          assert.equal((await send({ ...missing, ...change })).messages, missing.messages)
+        }
+        assert.deepEqual({ messages: request.messages, tools: request.tools }, original)
+      }
+    }
+    controller.abort()
+    const aborted = { ...parent, model: fast, purpose: 'compaction', tools: [], messages: [update] }
+    assert.equal((await call(adapter, aborted)).request.messages, aborted.messages)
+    hooks.dispose()
+  }
+})
+
+test('previous steps and abandoned ordinary streams cannot replace a completed effort', async () => {
+  for (const variant of ['old', 'prepared', 'unused', 'unused-prepared', 'partial', 'failed', 'retry']) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const controller = new AbortController()
+    const low = { ...normal, reasoningEffort: 'low' }
+    const subject = agent(variant, low)
+    const old = await step(subject, low, 1, controller)
+    const prepared = await adapter.prepareCall(old.provider, old.model, old.signal)
+    await Array.fromAsync(adapter.stream(old))
+    hooks['session/event'](subject.session, { type: 'step/end', data: { turn: 1, step: 1 } })
+    const selection = { provider: active.provider, model: active.model }
+    subject.model.select(selection)
+    const next = await step(subject, selection, 2, controller, 2)
+    await Array.fromAsync(adapter.stream({ ...next, reasoningEffort: 'high' }))
+    const extra = { ...next, reasoningEffort: 'max', messages: [] }
+    if (variant === 'old') await Array.fromAsync(adapter.stream(old))
+    if (variant === 'prepared') await Array.fromAsync(prepared.stream({ ...old, messages: [...old.messages] }))
+    if (variant === 'unused') adapter.stream(extra)
+    if (variant === 'unused-prepared') (await adapter.prepareCall(next.provider, next.model, next.signal)).stream(extra)
+    if (variant === 'partial') {
+      const stream = adapter.stream(extra)[Symbol.asyncIterator]()
+      await stream.next()
+      await stream.return()
+    }
+    if (variant === 'failed') await Array.fromAsync(adapter.stream({ ...extra, failure: { status: 400 } }))
+    if (variant === 'retry') await Array.fromAsync(adapter.stream(extra))
+    hooks['session/event'](subject.session, { type: 'assistant/message', data: { turn: 1, step: 2 } })
+    hooks['agent/status']({ agent: subject, status: 'idle' })
+    subject.model.select(active)
+    const { body } = await call(adapter, { ...await step(subject), finalPayload: true })
+    assert.equal(body.reasoning.effort, variant === 'retry' ? 'max' : 'high', variant)
+    hooks.dispose()
+  }
+})
+
 test('stable configuration mode anchors eligible turns and freezes prepared calls across mode changes', async () => {
   assert.equal(settings(Config({})).astraConfigurationUpdate, false)
   const stable = { ...config, astraConfigurationUpdate: true }
@@ -1267,4 +1343,44 @@ test('only an explicit disabled-effort 400 gets a hint, with original details an
     assert.equal(failure.message, message)
   }
   hooks.dispose()
+})
+
+test('a conflicting field in a disabled-value error overrides the effort hint', async () => {
+  const param = 'reasoning.effort'
+  const value = "Unsupported value: 'disabled'"
+  const other = value + " is not supported for 'tool_choice'"
+  for (const astraConfigurationUpdate of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate })
+    const req = await step(agent('rejection-field'))
+    const prepared = await adapter.prepareCall(req.provider, req.model, req.signal)
+    for (const [body, hint] of [
+      [{ param, message: value }, true],
+      [{ param, message: value + '.' }, true],
+      [{ param, message: value + ". Supported values are: 'low' and 'high'." }, true],
+      [{ param, message: value + " is not supported for 'reasoning.effort'" }, true],
+      [{ param, message: value + " Allowed values: 'low', 'high'." }, true],
+      [{ param, message: other }, false],
+      [{ param, message: value + " for 'tool_choice'." }, false],
+      [{ param, error: { message: other } }, false],
+      [{ param, error: other }, false],
+      [{ param, message: other.replace(' is', '\nis') }, false],
+      [{ param, message: other.replace('tool_choice', 'reasoning.effort.default') }, false],
+      [{ param, message: value + " is not supported for 'reasoning.effort." }, false],
+      [{ param: 'tool_choice', error: { param, message: value } }, false],
+    ]) {
+      const message = JSON.stringify(body)
+      const failure = Object.freeze({ status: 400, code: 'INVALID_REQUEST', message })
+      for (const source of [adapter, prepared]) {
+        const events = await Array.fromAsync(source.stream({ ...req, failure }))
+        assert.equal(events.length, 2)
+        const error = events[1].reason.failure
+        if (!hint) assert.equal(error, failure, message)
+        else {
+          assert.ok(error.message.startsWith(message + '\nAstra Persistent requires'), message)
+          assert.equal(error.message.includes('configuration_update'), astraConfigurationUpdate)
+        }
+      }
+    }
+    hooks.dispose()
+  }
 })

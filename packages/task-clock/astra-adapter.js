@@ -96,9 +96,12 @@ function rejectsDisabled({ status, message }) {
 function rejectsDisabledText(detail, param) {
   if (typeof detail !== 'string') return false
   const text = detail.trim().replaceAll('\\"', '"')
-  const rejected = /^(?:unsupported|invalid value for)\s+(["']?)reasoning[. ]effort\1(?:\s*:\s*|\s+)(.+)/i.exec(text)?.[2] ??
-    (param === 'reasoning.effort' && /^unsupported value:\s*(.+)/i.exec(text)?.[1])
+  const rejected = /^(?:unsupported|invalid value for)\s+(["']?)reasoning[. ]effort\1(?:\s*:\s*|\s+)(.+)/i.exec(text)?.[2]
   if (rejected) return /^(["']?)disabled\1(?=[.,;:]?(?:\s|$))/i.test(rejected)
+  // A bare value or a list of choices can rely on param. When the message
+  // names the rejected field, require that field to match as well.
+  if (param === 'reasoning.effort' &&
+      /^unsupported value:\s*(["']?)disabled\1[.,;:]?(?:$|\s+(?:supported|allowed) values(?: are)?\s*:\s*\S)/i.test(text)) return true
   return /^(?:unsupported value:\s*)?(["']?)disabled\1\s+is not supported for\s+(["']?)reasoning[. ]effort\2(?=[.,;:]?(?:\s|$))/i.test(text)
 }
 
@@ -109,6 +112,18 @@ function streamFailureCode(failure) {
   const text = failure.message.replace(/^(?:Error Code (?:undefined|null|unknown)?:\s*|Error Code |unknown:\s*)/i, '')
   if (/^gateway_concurrency_limit(?:\s*:|$)/i.test(text)) return 'RATE_LIMIT'
   if (/^(?:upstream_http2_stream_failed:\s*)?Upstream HTTP\/2 stream failed$/i.test(text)) return 'TRANSPORT'
+}
+
+// A lazy stream can be created but never read, or abandoned mid-attempt.
+// Keep the candidate on its original step only after normal completion.
+async function* trackOrdinary(stream, onComplete) {
+  let seen = false, failed = false
+  for await (const chunk of stream) {
+    seen = true
+    if (chunk.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) failed = true
+    yield chunk
+  }
+  if (seen && !failed) onComplete()
 }
 
 function bindProjection(start, projection) {
@@ -238,15 +253,18 @@ export function decorate(base, config, runtime) {
     runtime.prune()
     return info
   }
-  function dispatch(plain, local, efforts, request) {
+  function dispatch(plain, local, efforts, request, preparedStep) {
     // A saved scope change must never send a stale local effort to pi-ai.
     if (request.reasoningEffort === persistent && isAstra(request.model) &&
         (!local || !runtime.live || !selected(config, request))) {
       throw new Error('Astra Persistent selection changed. Select an available effort and retry.')
     }
     if (!local && !isAstra(request.model) && request.purpose !== 'compaction') return plain.stream(request)
-    const planned = runtime.plan(request, efforts)
-    if (!planned.persistent) return plain.stream(planned.request)
+    const planned = runtime.plan(request, efforts, preparedStep)
+    if (!planned.persistent) {
+      const stream = plain.stream(planned.request)
+      return planned.onComplete ? trackOrdinary(stream, planned.onComplete) : stream
+    }
     // A prepared endpoint stays frozen, but its borrowed level must still exist.
     const current = runtime.choices(request)
     if (!efforts.available || !current?.available || current.base !== efforts.base) {
@@ -265,6 +283,7 @@ export function decorate(base, config, runtime) {
         return pair && pair === lookup(provider, model) ? resolved(pair, info) : info
       }
       if (key === 'prepareCall') return async (provider, model, signal) => {
+        const preparedStep = runtime.preparedStep(signal)
         const pair = lookup(provider, model)
         if (!pair) {
           const plain = await adapter.prepareCall(provider, model, signal)
@@ -281,7 +300,7 @@ export function decorate(base, config, runtime) {
         return {
           ...plain,
           model: resolvedModel,
-          stream: request => dispatch(plain, prepared, pair.efforts, request),
+          stream: request => dispatch(plain, prepared, pair.efforts, request, preparedStep),
         }
       }
       if (key === 'stream') return request => {
