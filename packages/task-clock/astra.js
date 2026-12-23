@@ -1,4 +1,5 @@
 import { createClock, createTools, expired, limitReached, untilCheck } from './clock.js'
+import { projectPersistent } from './projection.js'
 import { intercept, isAstra, persistent, selected, targeted } from './astra-adapter.js'
 import { admitRecovery, idle, markLimit, recoveryCommand } from './recovery.js'
 
@@ -8,7 +9,53 @@ function primary(agent) {
     !header.delegationDepth && !agent.options?.subagentDepth
 }
 
-const visible = (request, name) => request.tools?.some(tool => tool.name === name && !tool.deferLoading)
+function declared(request, name) {
+  const tool = request.tools?.find(tool => tool.name === name)
+  if (!tool) return false
+  if (!tool.deferLoading) return true
+  for (let i = request.messages.length - 1; i >= 0; i--) {
+    const message = request.messages[i]
+    if (message.role !== 'developer') continue
+    const change = message.content.findLast(block => block.toolName === name &&
+      (block.type === 'tool-addition' || block.type === 'tool-removal'))
+    if (change) return change.type === 'tool-addition'
+  }
+  return false
+}
+
+function switchPosition(messages, userID, tools) {
+  if (userID == null) return
+  const at = messages.findIndex(message => message.role === 'user' && message.id === userID)
+  if (at < 0) return
+  // Earlier clock calls survive in history, but their request-only declarations
+  // do not. A fresh switch must never place those declarations after the calls.
+  for (const [index, message] of messages.entries()) {
+    if (index > at && (message.role === 'assistant' || message.id === userID)) return
+    if (message.role === 'assistant' && message.content.some(block =>
+      block.type === 'tool-call' && tools.some(tool => tool.name === block.name))) return
+  }
+  return at
+}
+
+function withoutClockUpdates(messages, names) {
+  const change = block => (block.type === 'tool-addition' || block.type === 'tool-removal') && names.includes(block.toolName)
+  if (!messages.some(message => message.role === 'developer' && message.content.some(change))) return messages
+  return messages.flatMap(message => {
+    if (message.role !== 'developer') return [message]
+    const content = message.content.filter(block => !change(block))
+    if (content.length === message.content.length) return [message]
+    return content.length ? [{ ...message, content }] : []
+  })
+}
+
+function withoutClockTools(request, names) {
+  const tools = request.tools?.filter(tool => !names.includes(tool.name))
+  return {
+    ...request,
+    messages: withoutClockUpdates(request.messages, names),
+    ...(tools ? { tools } : {}),
+  }
+}
 
 // Model selection belongs to DSH. Only the return effort is ephemeral.
 const routeKey = ({ provider, model }) => JSON.stringify([provider, model])
@@ -72,19 +119,22 @@ function instructions(request, [read, sleep]) {
     'Before ending substantial work, consider what “keep going” would mean. Complete any remaining step that materially advances or verifies the goal. Finish early when done.',
     'Across waits and compaction, keep the goal, verified progress, stopping condition and next check in context. Share material findings and limitations. When blocked or nearing a fixed limit, report verified progress, the blocker and remaining work.',
     'The local 24-hour deadline renews on the next step after 12 hours, subject to any fixed limit.',
-    visible(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline.',
-    visible(request, sleep.name) && 'Prefer completion signals. Use ' + sleep.name + ' only for necessary waits. Space checks according to expected progress and back off for slow jobs. New input wakes it. Check the result on wake.',
-    visible(request, 'ask_user_question') && 'When an unresolved decision belongs to the user, use ask_user_question, including at the end of a turn. Follow the dedicated plan approval flow when applicable.',
+    declared(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline.',
+    declared(request, sleep.name) && 'Prefer completion signals. Use ' + sleep.name + ' only for necessary waits. Space checks according to expected progress and back off for slow jobs. New input wakes it. Check the result on wake.',
+    declared(request, 'ask_user_question') && 'When an unresolved decision belongs to the user, use ask_user_question, including at the end of a turn. Follow the dedicated plan approval flow when applicable.',
   ].filter(Boolean).join('\n')
 }
 
-function reminder(time) {
+const tick = time => '<current_time_reminder>It is ' + time.time + '.</current_time_reminder>'
+
+function reminder(time, renewed, guidance) {
   return [
     '<persistent_mode>',
-    'The task deadline is ' + time.deadline + '.',
+    guidance,
+    'The task deadline is ' + time.deadline + (renewed ? '. This replaces the previous task deadline.' : '.'),
     time.expiresAt !== undefined && 'Fixed limit: ' + new Date(time.expiresAt).toISOString() + '. It cannot renew. Leave time to report progress and any unfinished work.',
     '</persistent_mode>',
-    '<current_time_reminder>It is ' + time.time + '.</current_time_reminder>',
+    tick(time),
   ].filter(Boolean).join('\n')
 }
 
@@ -97,6 +147,7 @@ export function applyAstra(ctx, config) {
   }
   const clock = createClock()
   const tools = createTools(clock, config.toolPrefix ?? 'clock', true)
+  const clockNames = Object.freeze(tools.map(tool => tool.name))
   const enabled = agent => {
     if (!primary(agent)) return false
     const selection = agent.model.current()
@@ -107,6 +158,8 @@ export function applyAstra(ctx, config) {
   const steps = new Map()
   const pending = new WeakMap()
   const previous = new WeakMap()
+  const projections = new WeakMap()
+  const baselines = new WeakMap()
   // DSH keeps the same signal across steps, steers and model changes.
   // Only the rolling clock is route-specific.
   const limits = new WeakMap()
@@ -145,6 +198,9 @@ export function applyAstra(ctx, config) {
     const active = root && selected(config, modelSelection) && runtime.supports(modelSelection)
     const valid = active && saved && saved.provider === route && saved.model === model && !limitReached(saved.expiresAt)
     const { decision, restored } = admitRecovery(proposed, valid ? saved : undefined, route === config.legacyProvider)
+    const hostRecovered = decision.kind !== 'reject' && decision.messages.some(message =>
+      message.source?.kind === 'session-auto-resume')
+    if (!active || hostRecovered || restored !== undefined) projections.delete(signal)
     if (decision.kind === 'reject' || !targeted(config, route, model)) {
       finish(agent)
       return decision
@@ -154,7 +210,9 @@ export function applyAstra(ctx, config) {
     // reject decision would silently settle a steer that just arrived.
     if (active && limitReached(limits.get(signal))) throw new Error(expired)
     const duration = active && !limits.has(signal) && restored === undefined ? config.astraMaxDurationMs : undefined
-    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, modelSelection,
+    const userID = active && step === 1 && restored === undefined && !hostRecovered
+      ? decision.messages.find(message => message.source?.kind === 'user')?.id : undefined
+    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, userID, modelSelection,
       duration, expiresAt: restored !== undefined ? saved.expiresAt : limits.get(signal) })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
@@ -169,10 +227,18 @@ export function applyAstra(ctx, config) {
     if (event.type === 'model/selection' && event.data.reasoningEffort !== persistent) {
       previous.get(session)?.delete(routeKey(event.data))
     }
-    if (!['step/start', 'step/end', 'turn/end', 'llm/retry', 'llm/retry-started'].includes(event.type)) return
+    if (!['step/start', 'step/end', 'turn/end', 'assistant/message', 'llm/retry', 'llm/retry-started'].includes(event.type)) return
     const step = steps.get(session.id)
     if (step?.agent.session !== session || step.turn !== event.data.turn) return
-    if (event.type === 'turn/end') finish(step.agent)
+    if (event.type === 'assistant/message') {
+      // Only a committed response proves the effective effort. Selections,
+      // failed attempts and interrupted partial messages are not baselines.
+      if (step.ordinary && event.data.step === step.step && !event.data.interrupted) {
+        const saved = baselines.get(session) ?? new Map()
+        saved.set(step.ordinary.key, step.ordinary)
+        baselines.set(session, saved)
+      }
+    } else if (event.type === 'turn/end') finish(step.agent)
     else if (step.active && event.data.step === step.step && event.type === 'step/start') {
       if (step.duration) step.expiresAt = event.time + step.duration
       limits.set(step.signal, step.expiresAt)
@@ -200,6 +266,7 @@ export function applyAstra(ctx, config) {
       for (const step of steps.values()) {
         if (step.active && (!selected(config, step.modelSelection) || !runtime.supports(step.modelSelection))) {
           clock.finish(step.agent)
+          projections.delete(step.signal)
           // Keep the admitted step's limit for late tools from its in-flight request.
           step.active = false
         }
@@ -217,7 +284,16 @@ export function applyAstra(ctx, config) {
       if (admitted && step.restored !== undefined && (!efforts || !local || !runtime.supports(request))) {
         throw new Error('Astra Persistent route changed during recovery. Check the selected model and effort.')
       }
-      if (!efforts) return { request }
+      if (!efforts) {
+        // A configured summarizer can receive another model's request header.
+        // Outside our routes a name alone does not establish tool ownership.
+        if (request.purpose === 'compaction') {
+          const inherited = tools.filter(tool => request.tools?.some(item =>
+            item.name === tool.name && item.description === tool.description))
+          if (inherited.length) return { request: withoutClockTools(request, inherited.map(tool => tool.name)) }
+        }
+        return { request }
+      }
       if (!admitted || !step.root) {
         // The TUI sends /btw and /recap as tool-free, untagged side calls
         // with the parent's last effort and a separate cancellation signal.
@@ -228,20 +304,53 @@ export function applyAstra(ctx, config) {
         if (local && !admitted && request.purpose === undefined && !side && source !== 'dsh-tui-recap') {
           throw new Error('Astra Persistent requires an active DSH conversation turn')
         }
-        const filtered = request.tools?.filter(tool => !tools.some(t => t.name === tool.name))
         return { request: {
-          ...request,
+          ...withoutClockTools(request, clockNames),
           ...(local ? { reasoningEffort: side ? efforts.preferred : efforts.base } : {}),
-          ...(filtered ? { tools: filtered } : {}),
         } }
       }
-      if (!local) return { request }
+      if (!local) {
+        if (request.provider !== config.legacyProvider) {
+          step.ordinary = { key: routeKey(request), route: efforts.route, reasoningEffort: request.reasoningEffort }
+        }
+        projections.delete(request.signal)
+        return { request }
+      }
       if (!runtime.live || !step.active || !step.time) throw new Error('Astra Persistent has no active task clock')
       if (limitReached(step.expiresAt)) throw new Error(expired)
-      const system = [request.system, instructions(request, tools)].filter(Boolean).join('\n\n')
-      const text = reminder(step.time)
-      const update = { role: 'developer', source: { kind: 'task-clock' }, content: [{ type: 'text', text }] }
-      return { persistent: true, request: { ...request, system, messages: [...request.messages, update] } }
+      const guidance = instructions(request, tools)
+      const previousProjection = projections.get(request.signal)
+      const retained = previousProjection?.turn === step.turn ? previousProjection : undefined
+      const completed = baselines.get(step.agent.session)?.get(routeKey(request))
+      const baseline = retained ? retained.baseline :
+        completed && completed.route === efforts.route ? completed.reasoningEffort : efforts.preferred
+      const stable = efforts.configurationUpdate === true && (baseline === undefined ||
+        (efforts.fixed.includes(baseline) && runtime.choices(request)?.fixed?.includes(baseline)))
+      const projected = projectPersistent({
+        messages: request.messages, time: step.time, turn: step.turn,
+        route: [request.provider, request.model, efforts.route],
+        shape: [request.system, guidance, request.tools],
+        previous: retained, configurationUpdate: stable, baseline,
+        anchor: stable && !retained ? switchPosition(request.messages, step.userID, tools) : undefined,
+        content: (renewed, first) => first === false && !renewed
+          ? tick(step.time) : reminder(step.time, renewed, first ? guidance : undefined),
+      })
+      projections.set(request.signal, projected.state)
+      if (!projected.state.configurationUpdate) {
+        const system = [request.system, guidance].filter(Boolean).join('\n\n')
+        return { persistent: true, projection: Object.freeze({ configurationUpdate: false }),
+          request: { ...request, system, messages: projected.messages } }
+      }
+      const projection = Object.freeze({
+        configurationUpdate: true,
+        baseline: projected.state.baseline,
+        clockNames,
+        tools: Object.freeze(tools.filter(tool => request.tools?.some(item => item.name === tool.name && !item.deferLoading))
+          .map(tool => tool.name)),
+        deferredTools: Object.freeze(tools.filter(tool => request.tools?.some(item => item.name === tool.name && item.deferLoading) &&
+          declared(request, tool.name)).map(tool => tool.name)),
+      })
+      return { persistent: true, projection, request: { ...request, messages: projected.messages } }
     },
   }
   // DSH checks conflicts and validates allow lists against the unscoped

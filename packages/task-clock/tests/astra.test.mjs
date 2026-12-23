@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { apply, Config, settings } from '../index.js'
 import { decorate, isAstra, selected } from '../astra-adapter.js'
 import { createClock, createTools, deadlineAt, maxSleepMs } from '../clock.js'
+import { configurationUpdateMarker } from '../projection.js'
 
 const config = { provider: 'example', model: 'gpt-6.3-astra', astraClock: 'local', legacyProvider: 'legacy' }
 const normal = { provider: config.provider, model: config.model, reasoningEffort: 'medium' }
@@ -18,7 +19,20 @@ function profiles(url = 'https://gateway.example/v1') {
     const mapped = provider === 'legacy' ? { medium: 'disabled' } : Object.fromEntries(levels.map(x => [x, x]))
     const entry = { id: config.model, api: 'openai-responses', reasoning: true, thinkingLevelMap: mapped }
     const profile = {
-      provider, api: entry.api, baseURL: url, piProvider: { getModels: () => [entry] },
+      provider, api: entry.api, baseURL: url, piProvider: {
+        getModels: () => [entry],
+        async *streamSimple(model, context, options) {
+          const body = {
+            input: context.messages.map(message => ({
+              role: message.role, content: (message.content ?? []).map(block => block.text ?? '').join(''),
+            })),
+            ...(context.tools?.length ? { tools: context.tools.map(tool => ({ type: 'function', name: tool.name })) } : {}),
+            reasoning: { effort: model.thinkingLevelMap?.[options?.reasoning] ?? options?.reasoning },
+          }
+          const next = await options?.onPayload?.(body, model)
+          yield { body: next ?? body }
+        },
+      },
       ...(provider === 'legacy' ? { reasoning: 'medium' } : {}),
     }
     return [provider, profile]
@@ -40,6 +54,16 @@ class PiAiAdapter {
   }
   async *stream(request, profile = this.config.profiles().get(request.provider)) {
     const entry = profile.piProvider.getModels()[0]
+    if (request.finalPayload) {
+      const context = {
+        messages: request.messages,
+        tools: request.tools?.filter(tool => !tool.deferLoading),
+      }
+      for await (const chunk of profile.piProvider.streamSimple(entry, context, {
+        reasoning: request.reasoningEffort, sessionId: request.sessionId, onPayload: request.onPayload,
+      })) yield chunk
+      return
+    }
     yield { request, wire: entry.thinkingLevelMap[request.reasoningEffort], baseURL: profile.baseURL }
     if (request.failure) yield { type: 'finish', reason: { kind: 'error', failure: request.failure } }
   }
@@ -89,18 +113,22 @@ function host(input = config) {
       status: 'idle', inbox: { nextStep: [], nextTurn: [] },
     }
   }
-  async function step(subject, selection = active, at = 0, controller = new AbortController(), step = 1) {
+  async function step(subject, selection = active, at = 0, controller = new AbortController(), step = 1, inputMessages) {
+    const user = { id: 'start', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'user' }] }
     const input = { agent: subject, modelSelection: selection, signal: controller.signal, turn: 1, step }
-    const decision = { kind: 'enter', messages: [] }
+    const decision = { kind: 'enter', messages: inputMessages ?? (step === 1 ? [user] : []) }
     const admitted = await hooks['agent/pre-step'](input, () => decision)
-    assert.equal(admitted.messages, decision.messages)
+    if (admitted.messages !== decision.messages) {
+      assert.equal(admitted.messages[0].source.astraMaxDurationMs, settings(raw).astraMaxDurationMs)
+      assert.equal(admitted.messages[0].id, user.id)
+    }
     assert.equal(!!admitted.startsRequestSeries, step === 1 && selected(settings(raw), selection) &&
       !subject.session.header.origin && !subject.session.header.delegationDepth)
     hooks['session/event'](subject.session, { type: 'step/start', time: at, data: { turn: 1, step } })
     return {
       ...selection, sessionId: subject.session.id, signal: controller.signal,
       tools: hooks.tools.getAll(subject).map(({ name }) => ({ name })),
-      system: 'original', messages: [{ role: 'user', content: [{ type: 'text', text: 'user' }] }],
+      system: 'original', messages: [user],
     }
   }
   return { hooks, adapter, original, agent, step, routes, raw, adapters, reload(value) { routes = value } }
@@ -157,6 +185,15 @@ test('the local picker checks inherited profiles without exposing settings or hi
   assert.deepEqual(await read(), [{ ...row, status: 'protocol' }])
   hooks['binding/dispose']()
   assert.deepEqual(await read(), [])
+  hooks.dispose()
+})
+
+test('the stable picker does not offer a provider without a payload hook', async () => {
+  const { hooks, routes } = host({ ...config, provider: 'other', astraConfigurationUpdate: true })
+  delete routes.get(active.provider).piProvider.streamSimple
+  assert.deepEqual(await (await hooks.route.fetch()).json(), [
+    { provider: active.provider, model: active.model, status: 'unknown' },
+  ])
   hooks.dispose()
 })
 
@@ -623,6 +660,293 @@ test('simultaneous turns, children, side conversations and auxiliary requests do
   hooks.dispose()
 })
 
+test('auxiliary tool filtering preserves text and unrelated native declarations without editing the parent', async () => {
+  for (const astraConfigurationUpdate of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate, toolPrefix: 'custom' })
+    const request = await step(agent('prefix'))
+    const text = { type: 'text', text: 'retain' }
+    const addition = toolName => ({ type: 'tool-addition', toolName })
+    const other = addition('read')
+    const mixed = { role: 'developer', content: [text, addition('custom_sleep'), other] }
+    const closing = { role: 'developer', content: [{ type: 'tool-removal', toolName: 'custom_sleep' }] }
+    const messages = [...request.messages, mixed, closing]
+    const tools = [...request.tools, { name: 'read', deferLoading: true }]
+    const original = structuredClone({ messages, tools })
+    for (const purpose of ['compaction', 'session-title']) {
+      const out = await call(adapter, { ...request, messages, tools, purpose })
+      assert.deepEqual(out.request.messages, [...request.messages, { role: 'developer', content: [text, other] }])
+      assert.deepEqual(out.request.tools, [{ name: 'read', deferLoading: true }])
+      assert.deepEqual({ messages, tools }, original)
+    }
+    hooks.dispose()
+  }
+})
+
+test('cross-model compaction drops only the clock definitions carried over from the parent', async () => {
+  for (const astraConfigurationUpdate of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate, toolPrefix: 'own' })
+    const subject = agent('foreign-summary')
+    const parent = await step(subject)
+    const [read, sleep] = hooks.tools.getAll(subject).map(({ name, description, parameters }) =>
+      ({ name, description, parameters }))
+    const foreign = { ...read, description: 'A different tool with the same name.' }
+    const tools = [foreign, { ...sleep, deferLoading: true }, { name: 'read' }]
+    const activation = name => ({ type: 'tool-addition', toolName: name })
+    const additions = { role: 'developer', content: [activation(read.name), activation(sleep.name)] }
+    const history = { role: 'assistant', content: [{ type: 'tool-call', name: sleep.name }] }
+    const messages = [...parent.messages, additions, history]
+    const original = structuredClone({ tools, messages })
+    for (const model of ['other', active.model + '-fast']) {
+      const request = { ...parent, model, reasoningEffort: 'high', messages, tools, purpose: 'compaction' }
+      for (const result of [await call(adapter, request), (await Array.fromAsync(adapter.stream(request)))[0]]) {
+        assert.deepEqual(result.request.tools, [foreign, tools[2]])
+        assert.deepEqual(result.request.messages,
+          [...parent.messages, { ...additions, content: [activation(read.name)] }, history])
+        assert.equal(result.request.reasoningEffort, 'high')
+      }
+      const ordinary = await call(adapter, { ...request, purpose: undefined })
+      assert.deepEqual(ordinary.request.tools, tools)
+      assert.deepEqual(ordinary.request.messages, messages)
+    }
+    assert.deepEqual({ tools, messages }, original)
+    hooks.dispose()
+  }
+})
+
+test('stable configuration mode anchors eligible turns and freezes prepared calls across mode changes', async () => {
+  assert.equal(settings(Config({})).astraConfigurationUpdate, false)
+  const stable = { ...config, astraConfigurationUpdate: true }
+  assert.equal(settings(Config(stable)).astraConfigurationUpdate, true)
+  const { hooks, adapter, raw, agent, step } = host(stable)
+  const subject = agent('stable')
+  const request = await step(subject)
+  const first = await call(adapter, request)
+  assert.equal(first.request.messages[0].content[0].text, configurationUpdateMarker)
+  assert.equal(first.request.messages[1], request.messages[0])
+  assert.equal(first.request.system, request.system)
+  assert.match(tail(first), /keep going/)
+  assert.deepEqual((await call(adapter, request)).request.messages, first.request.messages)
+
+  const original = request.messages
+  request.messages = [{ role: 'user', content: [{ type: 'text', text: 'rewritten' }] }]
+  const fallback = await call(adapter, request)
+  assert.equal(fallback.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
+  request.messages = original
+  assert.equal((await call(adapter, request)).request.messages.some(item =>
+    item.content?.[0]?.text === configurationUpdateMarker), false)
+
+  const middle = await call(adapter, await step(agent('middle'), active, 0, new AbortController(), 2))
+  assert.equal(middle.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
+  const legacyResult = await call(adapter, await step(agent('legacy-stable', legacy), legacy))
+  assert.equal(legacyResult.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
+
+  const hostResume = await call(adapter, await step(agent('host-resume'), active, 0, new AbortController(), 1, [{
+    id: 'resume', role: 'user', source: { kind: 'session-auto-resume' }, content: [{ type: 'text', text: 'continue' }],
+  }]))
+  assert.equal(hostResume.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
+
+  const hotRequest = await step(agent('hot-mode'))
+  const hotPrepared = await adapter.prepareCall(active.provider, active.model)
+  Object.assign(raw, Config({ ...stable, astraConfigurationUpdate: false }))
+  hooks['loader/volatile-update']()
+  const [frozen] = await Array.fromAsync(hotPrepared.stream(hotRequest))
+  assert.equal(frozen.request.messages[0].content[0].text, configurationUpdateMarker)
+  const standard = await call(adapter, hotRequest)
+  assert.equal(standard.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
+  hooks.dispose()
+})
+
+test('a removed sticky baseline and a changed tool shape latch legacy for the turn', async () => {
+  const stable = { ...config, astraConfigurationUpdate: true }
+  const { hooks, adapter, agent, step, routes, reload } = host(stable)
+  routes.get(active.provider).reasoning = 'high'
+  const subject = agent('baseline'), controller = new AbortController()
+  const first = await call(adapter, await step(subject, active, 0, controller, 1))
+  assert.equal(first.request.messages[0].content[0].text, configurationUpdateMarker)
+
+  const next = profiles()
+  const profile = next.get(active.provider)
+  profile.reasoning = 'medium'
+  profile.piProvider.getModels()[0].thinkingLevelMap.high = null
+  reload(next)
+  const second = await call(adapter, await step(subject, active, 1000, controller, 2))
+  assert.equal(second.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
+
+  const shaped = agent('shaped'), ctrl = new AbortController()
+  const request = await step(shaped, active, 0, ctrl, 1)
+  const anchored = await call(adapter, request)
+  assert.equal(anchored.request.messages[0].content[0].text, configurationUpdateMarker)
+  request.tools = request.tools.filter(tool => tool.name !== 'clock_sleep')
+  const fallback = await call(adapter, request)
+  assert.equal(fallback.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
+  hooks.dispose()
+})
+
+test('a new endpoint behind the same provider and model invalidates the previous prefix', async () => {
+  const { hooks, adapter, agent, step, reload } = host({ ...config, astraConfigurationUpdate: true })
+  const subject = agent('endpoint'), controller = new AbortController()
+  const effort = async n => (await call(adapter, {
+    ...await step(subject, active, n * 1000, controller, n), finalPayload: true,
+  })).body.reasoning.effort
+  assert.equal(await effort(1), 'medium')
+  reload(profiles('https://other.example/v1'))
+  assert.equal(await effort(2), 'disabled')
+  reload(profiles())
+  assert.equal(await effort(3), 'disabled')
+  hooks.dispose()
+})
+
+test('switching endpoints between turns cannot reuse an ordinary effort from the old gateway', async () => {
+  const stable = { ...config, astraConfigurationUpdate: true }
+  const { hooks, adapter, raw, agent, step, reload } = host(config)
+  const high = { ...normal, reasoningEffort: 'high' }
+  const subject = agent('new-endpoint', high)
+  await call(adapter, await step(subject, high))
+  hooks['session/event'](subject.session, { type: 'assistant/message', data: { turn: 1, step: 1 } })
+  hooks['agent/status']({ agent: subject, status: 'idle' })
+
+  Object.assign(raw, Config(stable))
+  hooks['loader/volatile-update']()
+  subject.model.select(active)
+  const baseline = async () => {
+    const request = await step(subject)
+    const { body } = await call(adapter, { ...request, finalPayload: true })
+    hooks['agent/status']({ agent: subject, status: 'idle' })
+    return body.reasoning.effort
+  }
+  reload(profiles())
+  assert.equal(await baseline(), 'high')
+  const changed = profiles('https://new.example/v1')
+  changed.get(active.provider).reasoning = 'low'
+  reload(changed)
+  assert.equal(await baseline(), 'low')
+  hooks.dispose()
+})
+
+test('a fixed effort withheld by the resolved picker cannot remain the top-level baseline', async () => {
+  const { hooks, adapter, agent, step, original, routes } = host({ ...config, astraConfigurationUpdate: true })
+  const subject = agent('withheld'), controller = new AbortController()
+  routes.get(active.provider).reasoning = 'high'
+  const effort = async n => (await call(adapter, {
+    ...await step(subject, active, n * 1000, controller, n), finalPayload: true,
+  })).body.reasoning.effort
+  assert.equal(await effort(1), 'high')
+  original.resolveModel = async () => ({ reasoning: { efforts: [{ id: 'medium' }] } })
+  assert.equal(await effort(2), 'disabled')
+  hooks.dispose()
+})
+
+test('only completed ordinary main steps set the baseline, independently of the toggle return level', async () => {
+  const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+  const subject = agent('completed', normal)
+  const ordinary = async (reasoningEffort, interrupted) => {
+    const selection = { ...normal, reasoningEffort }
+    subject.model.select(selection)
+    const request = await step(subject, selection)
+    await call(adapter, request)
+    if (interrupted !== 'failure') hooks['session/event'](subject.session, {
+      type: 'assistant/message', data: { turn: 1, step: 1, interrupted, message: { source: selection } },
+    })
+    hooks['agent/status']({ agent: subject, status: 'idle' })
+  }
+  const select = async () => {
+    subject.model.select({ ...normal, reasoningEffort: 'max' })
+    assert.equal((await hooks.persistent.handler({ agent: subject, rawInput: '', signal })).kind, 'success')
+    const { body } = await call(adapter, { ...await step(subject), finalPayload: true })
+    hooks['agent/status']({ agent: subject, status: 'idle' })
+    assert.equal((await hooks.persistent.handler({ agent: subject, rawInput: '', signal })).kind, 'success')
+    assert.equal(subject.model.current().reasoningEffort, 'max')
+    return body.reasoning.effort
+  }
+  assert.equal(await select(), 'medium')
+  await ordinary('high')
+  await ordinary('low', 'failure')
+  await ordinary('xhigh', true)
+  assert.equal(await select(), 'high')
+  await ordinary('off')
+  assert.equal(await select(), 'disabled')
+  hooks.dispose()
+})
+
+test('the switch precedes the exact initiating user and never follows earlier clock calls', async () => {
+  for (const toolPrefix of ['clock', 'alternate']) {
+    const { hooks, adapter, agent, step } = host({ ...config, toolPrefix, astraConfigurationUpdate: true })
+    const subject = agent('boundary')
+    const run = async transform => {
+      const request = await step(subject)
+      const [user] = request.messages
+      const assistant = { role: 'assistant', content: [{ type: 'text', text: 'previous reply' }] }
+      const context = { ...user, id: 'runtime', source: { kind: 'runtime-context' } }
+      const messages = transform(assistant, user, context)
+      const { body } = await call(adapter, { ...request, messages, finalPayload: true })
+      return body
+    }
+    const first = await run((assistant, user, context) => [assistant, user, context])
+    assert.deepEqual(first.input.map(item => item.type ?? item.role),
+      ['assistant', 'configuration_update', 'additional_tools', 'user', 'user', 'developer'])
+    for (const shape of [
+      (assistant, user, context) => [assistant, context],
+      (assistant, user) => [user, assistant],
+      (assistant, user) => [user, user],
+      (assistant, user) => [{ ...assistant, content: [{ type: 'tool-call', name: toolPrefix + '_curr_time' }] }, user],
+    ]) {
+      const fallback = await run(shape)
+      assert.equal(fallback.reasoning.effort, 'disabled')
+      assert.equal(fallback.input.some(item => item.type === 'configuration_update'), false)
+      assert.deepEqual(fallback.tools.map(tool => tool.name), [toolPrefix + '_curr_time', toolPrefix + '_sleep'])
+    }
+    hooks.dispose()
+  }
+})
+
+test('a same-turn ordinary detour or host recovery permanently retires the original anchor', async () => {
+  for (const recovery of [true, false]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const subject = agent('detour'), controller = new AbortController()
+    const send = async (level, number) => {
+      subject.model.select(level)
+      const request = await step(subject, level, number * 1000, controller, number)
+      return (await call(adapter, { ...request, finalPayload: true })).body
+    }
+    assert.equal((await send(active, 1)).reasoning.effort, 'medium')
+    if (recovery) {
+      const input = [{ id: 'resume', role: 'user', source: { kind: 'session-auto-resume' }, content: [] }]
+      const request = await step(subject, active, 2000, controller, 2, input)
+      assert.equal((await call(adapter, { ...request, finalPayload: true })).body.reasoning.effort, 'disabled')
+    } else await send(normal, 2)
+    assert.equal((await send(active, 3)).reasoning.effort, 'disabled')
+    hooks.dispose()
+  }
+})
+
+test('payload callbacks keep their own frozen projection across overlapping session steps', async () => {
+  const stable = { ...config, astraConfigurationUpdate: true }
+  const { hooks, adapter, agent, step } = host(stable)
+  const subject = agent('overlap')
+  const requestA = await step(subject)
+  const prepared = await adapter.prepareCall(active.provider, active.model)
+  const gate = Promise.withResolvers(), started = Promise.withResolvers()
+  requestA.finalPayload = true
+  requestA.onPayload = async body => { started.resolve(); await gate.promise; return body }
+  const pending = Array.fromAsync(prepared.stream(requestA))
+  await started.promise
+
+  hooks['agent/status']({ agent: subject, status: 'idle' })
+  const requestB = await step(subject, active, 1000, new AbortController(), 1)
+  requestB.tools = requestB.tools.filter(tool => tool.name === 'clock_curr_time')
+  requestB.finalPayload = true
+  const [newest] = await Array.fromAsync(adapter.stream(requestB))
+  gate.resolve()
+  const [oldest] = await pending
+  const names = body => body.input.flatMap(item => item.type === 'additional_tools'
+    ? item.tools.map(tool => tool.name) : [])
+  assert.deepEqual(names(oldest.body), ['clock_curr_time', 'clock_sleep'])
+  assert.deepEqual(names(newest.body), ['clock_curr_time'])
+  assert.equal(oldest.body.reasoning.effort, 'medium')
+  assert.equal(newest.body.reasoning.effort, 'medium')
+  hooks.dispose()
+})
+
 test('time coalesces within a second, renews at 12h and resets on a change of mode', async () => {
   const { hooks, adapter, step, agent } = host()
   const subject = agent('a'), ctrl = new AbortController()
@@ -897,6 +1221,15 @@ test('only an explicit disabled-effort 400 gets a hint, with original details an
     [400, wrapped({ param: 'reasoning.effort', message: rejection }), true],
     [400, wrapped({ error: 'invalid_request_error', message: rejection, param: 'reasoning.effort' }), true],
     [400, wrapped({ error: rejection, message: 'Bad Request', param: 'reasoning.effort' }), true],
+    [400, wrapped({ error: { error: { param: 'reasoning.effort', message: rejection } } }), true],
+    [400, wrapped({ error: { error: { param: 'input', message: rejection } } }), false],
+    [400, wrapped({ message: rejection, error: { param: 'input', message: 'Invalid content' } }), false],
+    [400, wrapped({ param: 'reasoning.effort', error: { message: choices } }), true],
+    [400, '400 ' + JSON.stringify({ error: { message: rejection } }), true],
+    [400, 'Bad Request: ' + JSON.stringify({ error: { message: rejection } }), true],
+    [400, 'Unsupported "reasoning.effort": disabled', true],
+    [400, 'Unsupported reasoning.effort "disabled".', true],
+    [400, 'Unsupported value: "disabled" is not supported for "reasoning.effort.', false],
     [400, wrapped({ error: rejection, message: 'Bad Request', param: 'input' }), false],
     [400, wrapped({ error: { param: 'reasoning.effort', message: choices } }), true],
     [400, wrapped({ message: choices }), false],

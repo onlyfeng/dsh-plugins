@@ -1,3 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { applyConfigurationUpdate } from './projection.js'
+
+const requestProjection = new AsyncLocalStorage()
+
 // DSH 0.3 validates the picker against adapter metadata before dispatch.
 // Keep pi-ai's profile, credential resolution, headers and replay owner intact.
 export const persistent = 'persistent'
@@ -12,7 +17,7 @@ function fixedEfforts(profile, entry) {
   if (!fixed.length) return
   const base = fixed.includes('medium') ? 'medium' : fixed[0]
   const preferred = fixed.includes(profile.reasoning) ? profile.reasoning : base
-  return { base, preferred }
+  return { base, preferred, fixed }
 }
 
 // Read the resolved model so catalog defaults and model overrides have
@@ -60,26 +65,41 @@ function withChoice(info, config, base) {
 function rejectsDisabled({ status, message }) {
   if (typeof message !== 'string') return false
   const prefix = /^(?:\S+ )?API error \(400\):\s*/i
-  if (status !== 400 && !(status == null && prefix.test(message))) return false
-  let body = message.replace(prefix, '').trim()
-  if (body.startsWith('{') || body.startsWith('400 "')) {
-    try { body = JSON.parse(body.replace(/^400 /, '')) } catch { return false }
+  const text = message.trim()
+  if (status !== 400 && !(status == null && prefix.test(text))) return false
+  let body = text.replace(prefix, '').replace(/^(?:400\s+|Bad Request:\s*)+/i, '').trim()
+  if (body.startsWith('{') || body.startsWith('"')) {
+    try { body = JSON.parse(body) } catch {
+      // A plain rejection can start with the quoted value "disabled".
+      if (body.startsWith('{')) return false
+    }
   }
-  // A string error can be a code or the diagnostic itself. Ignore echoed input.
-  const error = body.error
-  const param = error?.param ?? body.param
-  if (param != null && param !== 'reasoning.effort') return false
-  return rejectsDisabledText(error?.message ?? body.message ?? body, param) || rejectsDisabledText(error, param)
+  if (typeof body === 'string') return rejectsDisabledText(body)
+  // Check every enclosing parameter before accepting the innermost diagnostic.
+  // Do not inspect echoed requests, causes or unrelated sibling fields.
+  let param, detail
+  for (let depth = 0; depth < 4; depth++) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return false
+    if (body.param != null && body.param !== '') {
+      if (body.param !== 'reasoning.effort') return false
+      param = body.param
+    }
+    if (body.message != null) detail = body.message
+    if (body.error == null || typeof body.error === 'string') {
+      return rejectsDisabledText(detail, param) || rejectsDisabledText(body.error, param)
+    }
+    body = body.error
+  }
+  return false
 }
 
 function rejectsDisabledText(detail, param) {
   if (typeof detail !== 'string') return false
   const text = detail.trim().replaceAll('\\"', '"')
-  const rejected = /^unsupported reasoning[. ]effort\b\s*:?\s*(.+)/i.exec(text) ??
-    /^invalid value for\s+["']?reasoning[. ]effort["']?\s*:\s*(.+)/i.exec(text) ??
-    (param === 'reasoning.effort' && /^unsupported value:\s*(.+)/i.exec(text))
-  if (rejected) return /^(["']?)disabled\1(?=[.,;:]?(?:\s|$))/i.test(rejected[1])
-  return /^(?:unsupported value:\s*)?(["']?)disabled\1\s+is not supported for\s+["']?reasoning[. ]effort["']?(?=[.,;:]?(?:\s|$))/i.test(text)
+  const rejected = /^(?:unsupported|invalid value for)\s+(["']?)reasoning[. ]effort\1(?:\s*:\s*|\s+)(.+)/i.exec(text)?.[2] ??
+    (param === 'reasoning.effort' && /^unsupported value:\s*(.+)/i.exec(text)?.[1])
+  if (rejected) return /^(["']?)disabled\1(?=[.,;:]?(?:\s|$))/i.test(rejected)
+  return /^(?:unsupported value:\s*)?(["']?)disabled\1\s+is not supported for\s+(["']?)reasoning[. ]effort\2(?=[.,;:]?(?:\s|$))/i.test(text)
 }
 
 // Responses can send an error inside a successful HTTP stream. Only classify
@@ -91,7 +111,23 @@ function streamFailureCode(failure) {
   if (/^(?:upstream_http2_stream_failed:\s*)?Upstream HTTP\/2 stream failed$/i.test(text)) return 'TRANSPORT'
 }
 
-async function* persistentStream(stream) {
+function bindProjection(start, projection) {
+  // Providers can begin work at construction, iterator creation or first pull.
+  const iterator = requestProjection.run(projection, () => start()[Symbol.asyncIterator]())
+  const invoke = (method, args, fallback) => {
+    const fn = iterator[method]
+    if (!fn) return fallback()
+    return requestProjection.run(projection, () => fn.call(iterator, ...args))
+  }
+  return {
+    [Symbol.asyncIterator]() { return this },
+    next(...args) { return invoke('next', args, () => Promise.resolve({ done: true })) },
+    return(...args) { return invoke('return', args, () => Promise.resolve({ value: args[0], done: true })) },
+    throw(...args) { return invoke('throw', args, () => Promise.reject(args[0])) },
+  }
+}
+
+async function* persistentStream(stream, stable = false) {
   for await (const chunk of stream) {
     const reason = chunk.type === 'finish' && chunk.reason
     const failure = reason?.kind === 'error' && reason.failure
@@ -99,25 +135,55 @@ async function* persistentStream(stream) {
     if (code) {
       yield { ...chunk, reason: { ...reason, failure: { ...failure, code } } }
     } else if (failure && rejectsDisabled(failure)) {
-      const message = failure.message + '\nAstra Persistent requires a Responses route that accepts reasoning.effort="disabled". Check the route or select a fixed effort.'
+      const hint = stable
+        ? 'Astra Persistent requires a Responses route that accepts reasoning.effort="disabled" in configuration_update, plus additional_tools. Check the route or disable astraConfigurationUpdate.'
+        : 'Astra Persistent requires a Responses route that accepts reasoning.effort="disabled". Check the route or select a fixed effort.'
+      const message = failure.message + '\n' + hint
       yield { ...chunk, reason: { ...reason, failure: { ...failure, message } } }
+    } else if (stable && chunk.type === 'finish' && chunk.replayState?.response?.kind === 'pi-ai' &&
+        chunk.replayState.response.providerThinkingLevel === 'disabled') {
+      // Native pi-ai records the update it appended at the tail. We moved
+      // that switch to a request-only position. Do not replay it a second
+      // time, or leak it into a subsequent ordinary turn.
+      const { providerThinkingLevel, ...response } = chunk.replayState.response
+      yield { ...chunk, replayState: { ...chunk.replayState, response } }
     } else yield chunk
   }
 }
 
 // pi-ai's protocol has a fixed set of levels. Only the local view maps a level
-// to disabled. A mid-conversation developer message must stay at the tail.
-function view(base, profile, model, level, wire) {
+// to disabled. Stable mode owns the declarations at the final payload boundary.
+function view(base, profile, model, level, wire, stable = false) {
   const target = {
     ...model,
     thinkingLevelMap: { ...model.thinkingLevelMap, [level]: wire },
-    // A catalog model may otherwise move the effort to configuration_update
-    // and send a fixed effort at the top level. Keep ordinary calls untouched.
     ...(wire === 'disabled' ? { compat: {
       ...model.compat, supportsMidConvoSystemMessages: true, supportsMidConvoEffort: false,
     } } : {}),
   }
   const piProvider = { ...profile.piProvider, getModels: () => [target] }
+  if (stable) {
+    const streamSimple = profile.piProvider.streamSimple
+    piProvider.streamSimple = (resolved, context, options) => {
+      const projection = requestProjection.getStore()
+      if (!projection) throw new Error('Astra Persistent lost its prepared projection')
+      // On native routes pi-ai owns both the ordinary wire baseline and
+      // in-history fixed efforts. Only its final switch is ours to reposition.
+      const native = projection.configurationUpdate && model.compat?.supportsMidConvoEffort === true
+      const target = native ? { ...resolved, compat: { ...resolved.compat, supportsMidConvoEffort: true } } : resolved
+      const onPayload = options?.onPayload
+      return streamSimple.call(profile.piProvider, target, context, {
+        ...options,
+        // Let the same serializer reproduce an omitted ordinary effort,
+        // including its summary and encrypted-content defaults.
+        ...(projection.configurationUpdate && projection.baseline === undefined ? { reasoning: undefined } : {}),
+        async onPayload(body, resolvedModel) {
+          const next = await onPayload?.(body, resolvedModel)
+          return applyConfigurationUpdate(next ?? body, projection, native)
+        },
+      })
+    }
+  }
   const profiles = new Map([[profile.provider, { ...profile, piProvider }]])
   return new base.constructor({ ...base.config, profiles: () => profiles })
 }
@@ -136,17 +202,26 @@ export function decorate(base, config, runtime) {
     const profile = profiles.get(provider)
     if (!profile) return
     const legacy = provider === config.legacyProvider
+    const stable = !legacy && config.astraConfigurationUpdate
     const cached = views.get(profile)
     const previous = cached?.get(model)
-    if (previous?.legacy === legacy) return previous
+    if (previous?.legacy === legacy && previous?.configurationUpdate === stable) return previous
     const entry = profile?.piProvider?.getModels?.().find(item => item.id === model)
     if (compatibility(profile, entry, legacy) !== 'available') return
+    if (stable && typeof profile.piProvider.streamSimple !== 'function') {
+      runtime.warn()
+      return
+    }
     const efforts = legacy ? { base: 'medium', preferred: 'medium' } : fixedEfforts(profile, entry)
     efforts.available = true
+    efforts.configurationUpdate = stable
+    // An ordinary response can predate enabling stable mode. Keep its wire
+    // identity across equivalent profile reloads, but not a gateway change.
+    if (!legacy) efforts.route = JSON.stringify([entry.baseUrl ?? profile.baseURL, entry.compat])
     const pair = {
-      legacy, efforts,
+      legacy, efforts, configurationUpdate: stable, fixed: efforts.fixed,
       plain: legacy ? view(base, profile, entry, 'medium', 'medium') : base,
-      local: view(base, profile, entry, efforts.base, 'disabled'),
+      local: view(base, profile, entry, efforts.base, 'disabled', stable),
     }
     const models = cached ?? new Map()
     models.set(model, pair)
@@ -156,7 +231,9 @@ export function decorate(base, config, runtime) {
   function resolved(pair, info) {
     if (!pair || pair.legacy) return info
     const { efforts } = pair
-    efforts.available = !!info.reasoning?.efforts?.some(level => level.id === efforts.base)
+    const offered = new Set(info.reasoning?.efforts?.map(level => level.id))
+    efforts.available = offered.has(efforts.base)
+    if (pair.configurationUpdate) efforts.fixed = pair.fixed.filter(level => offered.has(level))
     if (efforts.available) return withChoice(info, config, efforts.base)
     runtime.prune()
     return info
@@ -167,7 +244,7 @@ export function decorate(base, config, runtime) {
         (!local || !runtime.live || !selected(config, request))) {
       throw new Error('Astra Persistent selection changed. Select an available effort and retry.')
     }
-    if (!local && !isAstra(request.model)) return plain.stream(request)
+    if (!local && !isAstra(request.model) && request.purpose !== 'compaction') return plain.stream(request)
     const planned = runtime.plan(request, efforts)
     if (!planned.persistent) return plain.stream(planned.request)
     // A prepared endpoint stays frozen, but its borrowed level must still exist.
@@ -175,7 +252,9 @@ export function decorate(base, config, runtime) {
     if (!efforts.available || !current?.available || current.base !== efforts.base) {
       throw new Error('Astra Persistent effort changed. Select an available effort and retry.')
     }
-    return persistentStream(local.stream({ ...planned.request, reasoningEffort: efforts.base }))
+    const start = () => local.stream({ ...planned.request, reasoningEffort: efforts.base })
+    const projected = efforts.configurationUpdate ? bindProjection(start, planned.projection) : start()
+    return persistentStream(projected, planned.projection?.configurationUpdate === true)
   }
 
   const proxy = new Proxy(base, {
@@ -189,7 +268,7 @@ export function decorate(base, config, runtime) {
         const pair = lookup(provider, model)
         if (!pair) {
           const plain = await adapter.prepareCall(provider, model, signal)
-          return isAstra(model) ? { ...plain, stream: request => dispatch(plain, undefined, undefined, request) } : plain
+          return { ...plain, stream: request => dispatch(plain, undefined, undefined, request) }
         }
         // Capture both calls before awaiting either one. A settings reload must
         // not change the endpoint or wire mapping of an already prepared call.
@@ -250,7 +329,10 @@ export function intercept(ctx, config, runtime) {
         if (!base || provider === config.legacyProvider) continue
         const profile = base.config.profiles().get(provider)
         for (const entry of profile?.piProvider?.getModels?.() ?? []) {
-          if (isAstra(entry.id)) rows.push({ provider, model: entry.id, status: compatibility(profile, entry) })
+          if (!isAstra(entry.id)) continue
+          const status = config.astraConfigurationUpdate && typeof profile.piProvider.streamSimple !== 'function'
+            ? 'unknown' : compatibility(profile, entry)
+          rows.push({ provider, model: entry.id, status })
         }
       }
       return rows

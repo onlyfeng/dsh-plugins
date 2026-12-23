@@ -28,6 +28,99 @@ async function run(ctx, agent, text) {
   return events
 }
 
+async function rejected(ctx, agent, text) {
+  const idle = waitIdle(ctx, agent)
+  agent.followup(message(text))
+  await idle
+  const events = await agent.session.readEvents()
+  const reason = events.findLast(event => event.type === 'turn/end').data.reason
+  assert.equal(reason.kind, 'error')
+  return reason.error.message
+}
+
+async function checkReplay(ctx, path, native = false) {
+  const prefix = native ? 'probe native ' : 'probe '
+  const handle = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...path, reasoningEffort: 'high' },
+  })
+  try {
+    const { agent } = handle
+    const select = reasoningEffort => agent.model.select({ ...path, reasoningEffort })
+    const toggle = async () => {
+      const { result } = await ctx.commands.execute(agent, '/persistent', [], AbortSignal.timeout(5000))
+      assert.equal(result.kind, 'success', result.text)
+    }
+    await run(ctx, agent, prefix + 'ordinary')
+    if (!native) {
+      select('low')
+      assert.match(await rejected(ctx, agent, 'probe failed'), /Rejected ordinary/)
+      select('max')
+    }
+    await toggle()
+    const events = await run(ctx, agent, prefix + 'switch')
+    assert.equal(events.filter(e => e.type === 'tool/call').length, 1)
+    assert.equal(events.filter(e => e.type === 'llm/retry').length, 1)
+    assert.doesNotMatch(JSON.stringify(agent.session.deriveMessages()), /<persistent_mode>|dsh_task_clock_configuration_update/)
+    await toggle()
+    assert.equal(agent.model.current().reasoningEffort, native ? 'high' : 'max')
+    await run(ctx, agent, prefix + 'return')
+  } finally { await handle.dispose() }
+}
+
+async function switchCheck(ctx) {
+  const path = { ...route, provider: 'transition' }
+  await checkReplay(ctx, path)
+  const implicit = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: path,
+  })
+  try {
+    const { agent } = implicit
+    await run(ctx, agent, 'probe implicit')
+    agent.model.select({ ...path, reasoningEffort: 'persistent' })
+    await run(ctx, agent, 'probe implicit switch')
+  } finally { await implicit.dispose() }
+
+  const fresh = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...path, reasoningEffort: 'persistent' },
+  })
+  try {
+    const { agent } = fresh
+    assert.match(await rejected(ctx, agent, 'probe rejected'), /Unsupported reasoning effort[\s\S]*disable astraConfigurationUpdate/)
+    assert.equal(agent.model.current().reasoningEffort, 'persistent')
+    let lift
+    const off = ctx.on('session/event', (session, event) => {
+      if (session === agent.session && event.type === 'tool/call' && !lift) {
+        lift = agent.ctx.tools.restrict({ allow: ['clock_curr_time'] })
+      }
+    }, { global: true })
+    try {
+      await run(ctx, agent, 'probe restrict')
+      assert.ok(lift)
+      assert.equal(ctx.tools.get('clock_sleep', agent), undefined)
+    } finally { off(); lift?.() }
+  } finally { await fresh.dispose() }
+
+  // The loop has already prepared this step when the llm/stream middleware runs.
+  // Toggle in both directions between preparation and the adapter's payload hook.
+  const hot = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...path, reasoningEffort: 'persistent' },
+  })
+  const settings = ctx.get('settings')
+  let sent = 0
+  const off = ctx.on('llm/stream', async function* (options, next) {
+    if (options.sessionId === hot.agent.session.id && !options.purpose) {
+      sent++
+      if (sent <= 2) await settings.update('task-clock', { astraConfigurationUpdate: sent === 2 },
+        settings.describe().find(item => item.ns === 'task-clock').revision)
+    }
+    return yield* next()
+  })
+  try {
+    await run(ctx, hot.agent, 'probe hot')
+    assert.equal(sent, 3)
+  } finally { off(); await hot.dispose() }
+}
+
 function assertFreshHeader(events) {
   const start = events.findLastIndex(e => e.type === 'step/start')
   const input = events.findLastIndex(e => e.type === 'user/message' && e.data.source?.kind === 'user')
@@ -141,20 +234,54 @@ async function settingsCheck(ctx) {
   assert.deepEqual(await modes(), [true, false, false, false, false])
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, exerciseSettings }) {
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, exerciseSettings }) {
   // Some rc.2 installs predate Astra in pi-ai's built-in model list.
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
     const inherited = { ...selection, provider: 'openai' }
+    if (stable) await checkReplay(ctx, { ...route, provider: 'openai' }, true)
     const handle = await ctx.agents.create({
       sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: inherited,
     })
     try {
-      await run(ctx, handle.agent, 'inherited persistent')
+      if (stable) {
+        const { agent } = handle
+        agent.model.select({ ...inherited, reasoningEffort: 'high' })
+        await run(ctx, agent, 'inherited ordinary prefix')
+        agent.model.select(inherited)
+        const lift = agent.ctx.tools.restrict({ allow: ['clock_curr_time'] })
+        let active = true
+        const off = ctx.on('session/event', (session, event) => {
+          if (session !== agent.session || event.type !== 'tool/call' || event.data.name !== 'clock_curr_time') return
+          release()
+        }, { global: true })
+        const release = () => { if (active) { active = false; off(); lift() } }
+        try {
+          await run(ctx, agent, 'inherited persistent with dynamic tool activation')
+          const events = await agent.session.readEvents()
+          assert.deepEqual(events.filter(event => event.type === 'tool/call').map(event => event.data.name),
+            ['clock_curr_time', 'clock_sleep'])
+          // A native deferred activation can be present in an auxiliary prefix.
+          // Its declaration and the block referring to it have to leave together.
+          const messages = agent.session.deriveMessages()
+          const tools = agent.session.requestHeader().tools
+          // DSH can route summarization to a different model with the original tools.
+          for (const target of [inherited, { provider: 'transition', model: 'other' }]) {
+            for await (const chunk of ctx.llm.stream({
+              ...target, purpose: 'compaction', sessionId: agent.session.id,
+              messages: target === inherited ? messages : [...messages, message('probe compaction')],
+              toolHistory: agent.session.toolHistory(), tools,
+            })) {
+              if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop', JSON.stringify(chunk.reason))
+            }
+          }
+        } finally { release() }
+      } else await run(ctx, handle.agent, 'inherited persistent')
       handle.agent.model.select({ ...inherited, reasoningEffort: 'medium' })
       await run(ctx, handle.agent, 'inherited ordinary')
     } finally { await handle.dispose() }
   } else if (exerciseSettings) console.log('No inherited Astra catalog entry')
+  if (exerciseSettings && stable) await switchCheck(ctx)
   if (exerciseSettings && http2) await retryCheck(ctx)
   if (exerciseSettings) await settingsCheck(ctx)
   const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
@@ -262,12 +389,11 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
     await interrupt(ctx, agent, 'steer')
     await interrupt(ctx, agent, 'stop')
     assert.equal((await command(agent, '/astra recover')).kind, 'error')
-    const idle = waitIdle(ctx, agent)
-    agent.followup(message('rejection'))
-    await idle
-    const reason = (await agent.session.readEvents()).findLast(e => e.type === 'turn/end').data.reason
-    assert.equal(reason.kind, 'error')
-    assert.match(reason.error.message, /Unsupported reasoning effort[\s\S]*Astra Persistent requires/)
+    // The first turn already used a clock. This request must stay on the
+    // standard protocol even when the experimental setting is enabled.
+    const diagnostic = await rejected(ctx, agent, 'rejection')
+    assert.match(diagnostic, /Unsupported reasoning effort[\s\S]*Astra Persistent requires/)
+    assert.match(diagnostic, /select a fixed effort/)
     assert.equal(agent.model.current().reasoningEffort, 'persistent')
 
     // Both an agent allow list and a policy refusal must apply to the new tools.

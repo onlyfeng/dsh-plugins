@@ -24,6 +24,8 @@ const concurrency = semver.gte(clock.version, '0.5.1')
 const staleExit = semver.gte(clock.version, '0.5.2')
 const quotedEffort = semver.gte(clock.version, '0.5.3')
 const http2 = semver.gte(clock.version, '0.5.5')
+const stable = process.env.DSH_TEST_ASTRA_CONFIGURATION_UPDATE === '1'
+if (stable) assert.ok(semver.gte(clock.version, '0.6.0'), 'Stable prefix verification requires task clock 0.6.0 or newer.')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
 const sandbox = profileSandbox('probe')
@@ -34,22 +36,58 @@ const levels = ['low', 'medium', 'high', 'xhigh', 'max']
 const sessionId = randomUUID()
 const requests = []
 const inherited = []
+const transitions = new Map()
 const failedAttempts = []
 let throttled, disconnected
+let replyNumber = 0
+const switches = new Set(['probe switch', 'probe native switch'])
+
+function replyItem(i, scenario, attempt, id) {
+  const invoke = (name, args = {}) => ({
+    type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id, name, arguments: JSON.stringify(args),
+  })
+  if (scenario) {
+    if ((switches.has(scenario) || scenario === 'probe restrict') && attempt === 1 ||
+        scenario === 'probe hot' && attempt <= 2) return invoke('clock_curr_time')
+  } else if (i === 0 || (stable && i === 101)) return invoke('clock_curr_time')
+  else if (stable && i === 102) return invoke('clock_sleep', { duration_ms: 1 })
+  else if ([1, 13, 15, 18, 20, 21].includes(i) || (limits && i === 24)) {
+    return invoke('clock_sleep', { duration_ms: i === 1 || i === 21 ? 10 : 30000 })
+  }
+  return { type: 'message', id: 'msg_' + id, role: 'assistant', content: [{ type: 'output_text', text: 'done', annotations: [] }] }
+}
 
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
-  const list = req.headers['x-astra-fixture'] === 'inherited' ? inherited : requests
-  const i = list === inherited ? 100 + list.length : requests.length
   const request = {
     path: req.url, body: JSON.parse(Buffer.concat(chunks).toString()),
     credential: req.headers.authorization === 'Bearer fixture',
     routeHeader: req.headers['x-astra-fixture'],
   }
+  const list = request.routeHeader === 'inherited' ? inherited : requests
+  const i = request.routeHeader === 'transition' ? undefined : list === inherited ? 100 + list.length : requests.length
+  // Route new transition cases by the initiating input, independently of
+  // the older version-gated sequence and of the number of tool steps.
+  let scenario, attempt
+  if (request.routeHeader === 'transition' || (stable && list === inherited)) {
+    scenario = request.body.input.filter(item => item.role === 'user').flatMap(item => item.content)
+      .findLast(part => part.text?.startsWith('probe '))?.text
+  }
+  if (scenario) {
+    const group = transitions.get(scenario) ?? []
+    attempt = group.push(request)
+    transitions.set(scenario, group)
+    if (scenario === 'probe failed' || scenario === 'probe rejected') {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      const message = scenario === 'probe failed' ? 'Rejected ordinary' : 'Unsupported reasoning effort: "disabled"'
+      res.end(JSON.stringify({ error: { message } }))
+      return
+    }
+  }
   // Fail once after the first clock call, then let DSH retry that same step.
-  if (concurrency && i === 1 && !throttled) {
-    throttled = request
+  if ((switches.has(scenario) && attempt === 2) || (concurrency && i === 1 && !throttled)) {
+    if (!scenario) throttled = request
     const error = { code: 'gateway_concurrency_limit', message: 'Too many requests in flight' }
     const failed = { type: 'response.failed', response: { id: 'resp_limit', status: 'failed', error } }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -72,7 +110,7 @@ const server = createServer(async (req, res) => {
     res.end(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join(''))
     return
   }
-  list.push(request)
+  if (!scenario) list.push(request)
   if (i === 16) {
     res.writeHead(400, { 'content-type': 'application/json' })
     const message = quotedEffort ? 'Unsupported reasoning effort: "disabled"' : 'Unsupported reasoning effort: disabled'
@@ -84,11 +122,8 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify({ error: { message: 'Rate limit reached', code: 'rate_limit_exceeded' } }))
     return
   }
-  const item = [0, 1, 13, 15, 18, 20, 21].includes(i) || (limits && i === 24)
-    ? { type: 'function_call', id: 'fc_' + i, call_id: 'call_' + i, name: i ? 'clock_sleep' : 'clock_curr_time',
-        arguments: i ? JSON.stringify({ duration_ms: i === 1 || i === 21 ? 10 : 30000 }) : '{}' }
-    : { type: 'message', id: 'msg_' + i, role: 'assistant', content: [{ type: 'output_text', text: 'done', annotations: [] }] }
-  const id = 'resp_' + i
+  const item = replyItem(i, scenario, attempt, ++replyNumber)
+  const id = 'resp_' + replyNumber
   const frames = [
     { type: 'response.created', response: { id } },
     { type: 'response.output_item.added', output_index: 0, item },
@@ -111,6 +146,7 @@ async function launch(recover) {
     { id: 'llm-pi-ai', ...(recover ? { inject: ['astraClockReady'] } : {}), config: { providers: {
       openai: { apiKeyEnv: endpoint.apiKeyEnv, baseURL: endpoint.baseURL, headers: { 'x-astra-fixture': 'inherited' } },
       example: { ...endpoint, models: [entry, { ...entry, id: 'other' }, { ...entry, id: model + '-fast' }] },
+      transition: { ...endpoint, headers: { 'x-astra-fixture': 'transition' }, models: [entry, { ...entry, id: 'other' }] },
       second: failing(1),
       noRetry: failing(0),
       partial: { ...endpoint, reasoning: 'high', models: [{ ...entry, reasoningEfforts: { low: 'low', high: 'high' } }] },
@@ -118,9 +154,9 @@ async function launch(recover) {
       legacy: { ...endpoint, models: [{ ...entry, reasoningEfforts: { medium: 'disabled' } }], reasoning: 'medium' },
     } } },
     recover
-      ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy' } }
-      : { id: 'task-clock', disabled: false },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, exerciseSettings: !recover } }] },
+      ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy', astraConfigurationUpdate: stable } }
+      : { id: 'task-clock', disabled: false, config: { astraConfigurationUpdate: stable } },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
@@ -154,14 +190,37 @@ try {
   copyFileSync(new URL('./fixtures/dsh-astra-probe.mjs', import.meta.url), join(profile, 'probe.mjs'))
   const skipInherited = await launch(false)
   await launch(true)
-  assert.equal(inherited.length, skipInherited ? 0 : 2)
+  assert.equal(inherited.length, skipInherited ? 0 : stable ? 6 : 2)
   for (const request of inherited) {
     assert.equal(request.credential, true)
     assert.equal(request.path, '/v1/responses')
     assert.equal(request.body.model, model)
   }
   if (skipInherited) console.log('No inherited Astra catalog entry. Verifying explicit Responses routes only.')
-  else {
+  else if (stable) {
+    const [before, first, activated, continued, auxiliary, ordinary] = inherited.map(request => request.body)
+    assert.deepEqual(first.reasoning, before.reasoning)
+    assert.deepEqual(first.tools, before.tools)
+    assert.deepEqual(first.input.slice(0, before.input.length), before.input)
+    const disabled = item => item.type === 'configuration_update' && item.reasoning.effort === 'disabled'
+    assert.equal(first.input.filter(disabled).length, 1)
+    const at = first.input.findIndex(disabled)
+    assert.deepEqual(first.input[at + 1].tools.map(tool => tool.name), ['clock_curr_time'])
+    assert.equal(first.input[at + 2].role, 'user')
+    for (const body of [activated, continued]) {
+      assert.equal(body.reasoning.effort, 'disabled')
+      assert.equal(body.input.some(item => item.type === 'configuration_update'), false)
+    }
+    const declarations = activated.input.flatMap(item => item.type === 'additional_tools' ? item.tools ?? [] : [])
+    assert.ok(declarations.some(tool => tool.name === 'clock_sleep'))
+    for (const body of [auxiliary, ordinary]) {
+      assert.doesNotMatch(JSON.stringify(body.input), /<persistent_mode>/)
+      assert.equal(body.input.some(disabled), false)
+      assert.equal(body.reasoning.effort, 'medium')
+      const offered = [...body.tools ?? [], ...body.input.flatMap(item => item.tools ?? [])]
+      assert.equal(offered.some(tool => tool.name.startsWith('clock_')), false)
+    }
+  } else {
     const [persistent, ordinary] = inherited.map(request => request.body)
     assert.equal(persistent.reasoning.effort, 'disabled')
     assert.equal(persistent.input.some(item => item.type === 'configuration_update'), false)
@@ -171,42 +230,152 @@ try {
   }
   const expected = ['disabled', 'disabled', 'disabled', ...levels, 'medium', 'medium', 'disabled', 'medium', 'medium',
     ...Array(limits ? 16 : 14).fill('disabled'), ...(toggle ? ['disabled', 'high', 'low', 'low'] : [])]
-  assert.deepEqual(requests.map(r => r.body.reasoning?.effort), expected)
+  const recovered = expected.length - (toggle ? 4 : 0) - 2
+  // The original session has historical clock calls from index 13 onwards.
+  const anchoredAt = i => stable && expected[i] === 'disabled' && i !== 10 &&
+    (i < 13 || i > 23) && i !== recovered
+  const wireExpected = expected.map((effort, i) => anchoredAt(i) ? 'medium' : effort)
+  // The low level was selected but never sent. The provider default is high.
+  if (stable && toggle) wireExpected[expected.length - 4] = 'high'
+  assert.deepEqual(requests.map(r => r.body.reasoning?.effort), wireExpected)
   const deadlines = requests.map(({ path, body, credential, routeHeader }, i) => {
     assert.equal(path, '/v1/responses')
     assert.equal(credential, true)
     assert.equal(routeHeader, 'preserved')
     assert.equal(body.model, model)
-    const names = body.tools?.map(t => t.name) ?? []
+    const additional = body.input.filter(item => item.type === 'additional_tools')
+    const added = additional.flatMap(item => item.tools ?? [])
+    const names = [...(body.tools ?? []), ...added].map(tool => tool.name)
     const active = expected[i] === 'disabled'
-    assert.equal(names.includes('clock_curr_time'), active)
-    assert.equal(names.includes('clock_sleep'), active && i !== 17)
-    assert.equal(JSON.stringify(body.input).split('<persistent_mode>').length - 1, Number(active))
+    const anchored = anchoredAt(i)
+    const configurations = body.input.filter(item => item.type === 'configuration_update')
+    assert.equal(configurations.length, Number(anchored))
+    assert.equal(additional.length, Number(anchored))
+    assert.equal(names.filter(name => name === 'clock_curr_time').length, Number(active))
+    assert.equal(names.filter(name => name === 'clock_sleep').length, Number(active && i !== 17))
+    const ticks = body.input.filter(item => typeof item.content === 'string' && item.content.includes('<persistent_mode>'))
+    assert.equal(ticks.length > 0, active)
+    assert.equal(JSON.stringify(body.input).includes('dsh_task_clock_configuration_update'), false)
     if (!active) return
-    const tail = body.input.at(-1)
-    assert.equal(tail.role, 'developer')
-    const prefix = JSON.stringify([body.instructions, ...body.input.slice(0, -1)])
-    assert.equal((limits ? prefix : tail.content).includes('Use clock_sleep'), i !== 17)
+    const latest = ticks.at(-1).content
+    const instructions = limits ? JSON.stringify([body.instructions, ...body.input]) : latest
+    assert.equal(instructions.includes('Use clock_sleep'), i !== 17)
     if (limits) {
-      assert.doesNotMatch(tail.content, /clock_sleep|clock_curr_time/)
-      assert.equal(tail.content.includes('Fixed limit'), i >= 24 && i <= 27)
+      if (!anchored) assert.doesNotMatch(latest, /clock_sleep|clock_curr_time/)
+      assert.equal(latest.includes('Fixed limit'), i >= 24 && i <= 27)
     }
+    if (anchored) {
+      assert.equal(configurations[0].reasoning.effort, 'disabled')
+      const at = body.input.indexOf(configurations[0])
+      assert.equal(body.input[at + 1], additional[0])
+      assert.equal(body.input[at + 2].role, 'user')
+      assert.equal(body.input.slice(0, at).some(item =>
+        item.type === 'function_call' && item.name?.startsWith('clock_')), false)
+      assert.equal((body.tools ?? []).some(tool => tool.name.startsWith('clock_')), false)
+    } else assert.equal(body.input.at(-1).role, 'developer')
     assert.doesNotMatch(JSON.stringify(body), /astraMaxDurationMs|expiresAt/)
-    assert.match(tail.content, /<current_time_reminder>/)
-    const deadline = /The task deadline is (.+Z)\./.exec(tail.content)?.[1]
+    assert.match(latest, /<current_time_reminder>/)
+    const deadline = /The task deadline is (.+Z)\./.exec(latest)?.[1]
     assert.ok(deadline)
     return deadline
   })
   assert.equal(new Set(deadlines.slice(0, 3)).size, 1)
   if (concurrency) {
-    assert.equal(throttled.body.reasoning.effort, 'disabled')
-    assert.deepEqual(throttled.body.input.at(-1), requests[1].body.input.at(-1))
+    assert.equal(throttled.body.reasoning.effort, wireExpected[1])
+    if (stable) assert.deepEqual(throttled.body, requests[1].body)
+    else assert.deepEqual(throttled.body.input.at(-1), requests[1].body.input.at(-1))
   }
   if (http2) {
     assert.deepEqual(disconnected, requests[2])
     assert.equal(failedAttempts.length, 4) // Exhaust once, then cancel and disable retries.
     assert.deepEqual(failedAttempts[0], failedAttempts[1])
-    assert.ok(failedAttempts.every(r => r.body.reasoning.effort === 'disabled'))
+    for (const attempt of failedAttempts) {
+      assert.equal(attempt.path, '/v1/responses')
+      assert.equal(attempt.credential, true)
+      assert.equal(attempt.routeHeader, 'retry')
+      assert.equal(attempt.body.model, model)
+      assert.ok(Array.isArray(attempt.body.input) && attempt.body.input.length > 0)
+      assert.equal(JSON.stringify(attempt.body.input).includes('dsh_task_clock_configuration_update'), false)
+    }
+    assert.ok(failedAttempts.every(r => r.body.reasoning.effort === (stable ? 'medium' : 'disabled')))
+  }
+  if (stable) {
+    const cases = (name, count, expectedModel = model) => {
+      const group = transitions.get('probe ' + name)
+      assert.equal(group?.length, count, name)
+      return group.map(({ body, credential, path, routeHeader }) => {
+        assert.equal(credential, true)
+        assert.equal(routeHeader, name.startsWith('native ') ? 'inherited' : 'transition')
+        assert.equal(path, '/v1/responses')
+        assert.equal(body.model, expectedModel)
+        assert.doesNotMatch(JSON.stringify(body), /dsh_task_clock_configuration_update/)
+        return body
+      })
+    }
+    const [failed] = cases('failed', 1)
+    const [implicit] = cases('implicit', 1)
+    const [implicitSwitch] = cases('implicit switch', 1)
+    const [rejected] = cases('rejected', 1)
+    const [full, restricted] = cases('restrict', 2)
+    const [hot, off, latched] = cases('hot', 3)
+    assert.equal(transitions.size, skipInherited ? 9 : 13)
+    if (!skipInherited) {
+      const [compact] = cases('compaction', 1, 'other')
+      const declared = [...compact.tools ?? [], ...compact.input.flatMap(item => item.tools ?? [])]
+      assert.deepEqual(declared.filter(tool => tool.name.startsWith('clock_')).map(tool => tool.name), [])
+      assert.ok(compact.input.some(item => item.type === 'function_call' && item.name === 'clock_sleep'))
+      assert.doesNotMatch(JSON.stringify(compact.input), /<persistent_mode>/)
+    }
+    assert.equal(failed.reasoning.effort, 'low')
+    for (const prefix of skipInherited ? [''] : ['', 'native ']) {
+      const [ordinary] = cases(prefix + 'ordinary', 1)
+      const [first, next, retry] = cases(prefix + 'switch', 3)
+      const [after] = cases(prefix + 'return', 1)
+      const disabled = item => item.type === 'configuration_update' && item.reasoning.effort === 'disabled'
+      const effort = body => body.input.findLast(item => item.type === 'configuration_update')?.reasoning.effort ??
+        body.reasoning?.effort
+      assert.equal(effort(ordinary), 'high')
+      assert.deepEqual(first.input.slice(0, ordinary.input.length), ordinary.input)
+      assert.deepEqual(next.input.slice(0, first.input.length), first.input)
+      assert.deepEqual(retry, next)
+      for (const body of [first, next]) {
+        assert.deepEqual(body.reasoning, ordinary.reasoning)
+        assert.deepEqual(body.tools, ordinary.tools)
+        assert.equal(body.input.filter(disabled).length, 1)
+        const at = body.input.findIndex(disabled)
+        assert.ok(at >= ordinary.input.length)
+        assert.equal(body.input[at + 1].type, 'additional_tools')
+        assert.deepEqual(body.input[at + 1].tools.map(tool => tool.name), ['clock_curr_time', 'clock_sleep'])
+        assert.equal(body.input[at + 2].content[0].text, 'probe ' + prefix + 'switch')
+      }
+      assert.equal(effort(after), prefix ? 'high' : 'max')
+      assert.equal(after.input.some(disabled), false)
+      assert.doesNotMatch(JSON.stringify(after.input), /<persistent_mode>/)
+      const tools = [...after.tools ?? [], ...after.input.flatMap(item => item.tools ?? [])]
+      assert.equal(tools.some(tool => tool.name.startsWith('clock_')), false)
+      if (!prefix) assert.doesNotMatch(JSON.stringify(after.input), /configuration_update|additional_tools/)
+    }
+    assert.deepEqual(implicitSwitch.input.slice(0, implicit.input.length), implicit.input)
+    assert.deepEqual(implicitSwitch.reasoning, implicit.reasoning)
+    assert.deepEqual(implicitSwitch.include, implicit.include)
+    assert.equal(implicitSwitch.input.filter(item => item.type === 'configuration_update').length, 1)
+    for (const body of [rejected, full]) {
+      assert.equal(body.input.filter(item => item.type === 'configuration_update').length, 1)
+    }
+    assert.equal(restricted.reasoning.effort, 'disabled')
+    assert.doesNotMatch(JSON.stringify(restricted.input), /configuration_update|additional_tools|Use clock_sleep/)
+    assert.deepEqual(restricted.tools.filter(tool => tool.name.startsWith('clock_')).map(tool => tool.name), ['clock_curr_time'])
+    assert.equal(hot.input.filter(item => item.type === 'configuration_update').length, 1)
+    for (const body of [off, latched]) {
+      assert.equal(body.reasoning.effort, 'disabled')
+      assert.doesNotMatch(JSON.stringify(body.input), /configuration_update|additional_tools/)
+    }
+    const anchors = requests.slice(0, 3).map(({ body }) => body.input.findIndex(item => item.type === 'configuration_update'))
+    assert.ok(anchors[0] > 0)
+    assert.equal(new Set(anchors).size, 1)
+    for (const i of [1, 2]) {
+      assert.deepEqual(requests[i].body.input.slice(0, requests[i - 1].body.input.length), requests[i - 1].body.input)
+    }
   }
   assert.equal(deadlines[13], deadlines[14])
   assert.notEqual(deadlines[14], deadlines[15])
@@ -215,8 +384,10 @@ try {
   const recovery = toggle ? deadlines.slice(0, -4) : deadlines
   assert.equal(recovery.at(-3), recovery.at(-2))
   assert.notEqual(recovery.at(-1), recovery.at(-2))
-  const total = requests.length + inherited.length + failedAttempts.length + Number(!!throttled) + Number(!!disconnected)
-  console.log('Astra verified with DSH ' + version + ' across two processes and ' + total + ' local Responses requests.')
+  const total = requests.length + inherited.length + failedAttempts.length + Number(!!throttled) + Number(!!disconnected) +
+    [...transitions.values()].reduce((count, group) => count + group.length, 0)
+  console.log('Astra ' + (stable ? 'stable prefix' : 'standard protocol') + ' verified with DSH ' + version +
+    ' across two processes and ' + total + ' local Responses requests.')
 } finally {
   server.closeAllConnections()
   server.close()

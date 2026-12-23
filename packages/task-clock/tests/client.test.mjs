@@ -177,6 +177,37 @@ test('time limits are independent of the route and can be cleared from automatic
   assert.equal(writes.length, 1)
 })
 
+test('stable prefix configuration is optional and independent of the route and time limit', () => {
+  const enable = { op: 'set', path: ['astraConfigurationUpdate'], value: true }
+  const disable = { op: 'unset', path: ['astraConfigurationUpdate'] }
+  assert.deepEqual(copy(operations({ ...local, configuration: true }, local)), [enable])
+  assert.deepEqual(copy(operations({ ...local, configuration: false }, { ...local, astraConfigurationUpdate: true })), [disable])
+  assert.deepEqual(copy(operations(local, { ...local, astraConfigurationUpdate: true })), [])
+  const { elements } = picker({ ...local, astraConfigurationUpdate: true })
+  const selects = elements().filter(el => el.type === 'select')
+  assert.equal(selects.at(-2).props.value, 'true')
+  assert.equal(selects.at(-1).props.value, 0)
+  const disabled = picker({ ...local, astraClock: 'off', legacyProvider: 'old', astraConfigurationUpdate: true })
+  assert.ok(disabled.elements().some(el => el.children.includes('configurationPreserved')))
+})
+
+test('a failed catalog permits only reverting the experimental protocol on the same pinned route', async () => {
+  const { elements, writes, state } = picker({ ...local, astraConfigurationUpdate: true, astraMaxDurationMs: 900000 })
+  const controls = () => elements().filter(el => el.type === 'select')
+  const save = () => elements().find(el => el.type === 'button' && el.children.includes('save')).props
+  controls().at(-2).props.onChange({ target: { value: 'false' } })
+  assert.equal(save().disabled, false)
+  await save().onClick()
+  assert.deepEqual(copy(writes), [[[{ op: 'unset', path: ['astraConfigurationUpdate'] }], 9]])
+  controls().at(-2).props.onChange({ target: { value: 'false' } })
+  controls()[0].props.onChange({ target: { value: 'missing' } })
+  assert.equal(save().disabled, true)
+  await save().onClick()
+  state.writable = false
+  assert.equal(save().disabled, true)
+  assert.equal(writes.length, 1)
+})
+
 test('one save fences the revision, preserves the legacy model and never rewrites provider profiles', async () => {
   const writes = []
   const form = { mutate(ops, revision) { writes.push([ops, revision]); return Promise.resolve(true) } }
