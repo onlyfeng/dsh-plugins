@@ -12,6 +12,9 @@ window.__ModuleLoader__.load({
       hint: '选择下列模型后，使用 /persistent 切换当前会话，或直接选择 Persistent 档。',
       limit: '每轮任务时限', rolling: '自动续期（默认）', minutes: ' 分钟', hours: ' 小时',
       durationHint: '仅对新任务生效。固定时限从首次进入 Persistent 开始，等待和恢复均计时。到期停止后续调度，已运行的操作可能稍后返回。',
+      configuration: '缓存前缀（实验）', legacyWire: '标准', stableWire: '稳定前缀',
+      configurationHint: '仅适用于同时支持 configuration_update、additional_tools 和 disabled 的 Responses 网关。自动检测会对所有兼容模型启用。仅需一条线路时，请固定模型。恢复任务、历史中已有时钟调用或工具变化时会回到标准协议。网关拒绝后显示原错误。',
+      configurationPreserved: '已保留稳定前缀设置。恢复自动检测时，所有兼容模型都会启用该设置。',
       save: '保存选择', saving: '正在保存…', saved: '已保存', reset: '撤销更改',
       unavailable: '请先启用任务时钟插件。', readOnly: '当前配置只读。',
       missing: '选择的模型当前不可用。请检查凭据，或改选其他模型。',
@@ -32,6 +35,9 @@ window.__ModuleLoader__.load({
       hint: 'Choose a listed model, then use /persistent in this conversation or select the Persistent effort.',
       limit: 'Time limit per task', rolling: 'Auto-renew (default)', minutes: ' min', hours: ' h',
       durationHint: 'Applies to new tasks. A fixed limit starts on first entering Persistent and includes waits and recovery. Scheduling stops at the limit. Work in progress may finish later.',
+      configuration: 'Cache prefix (experimental)', legacyWire: 'Standard', stableWire: 'Stable prefix',
+      configurationHint: 'Requires a Responses gateway supporting configuration_update, additional_tools and disabled. Automatic detection applies to all compatible models. Pin a model to limit the scope. Recovery, earlier clock calls or tool changes use the standard protocol. Gateway errors remain visible.',
+      configurationPreserved: 'The stable prefix setting is saved. Restoring automatic detection will enable it for all compatible models.',
       save: 'Save selection', saving: 'Saving…', saved: 'Saved', reset: 'Discard changes',
       unavailable: 'Enable the task clock plugin first.', readOnly: 'These settings are read-only.',
       missing: 'The selected model is unavailable. Check the credential or choose another model.',
@@ -80,6 +86,9 @@ window.__ModuleLoader__.load({
         ops.push(set('astraClock', 'local'), set('provider', target.provider), set('model', target.model),
           set('useModelDefault', true))
         if (value.legacyProvider && !value.legacyModel && value.model) ops.push(set('legacyModel', value.model))
+      }
+      if (target.configuration !== undefined && target.configuration !== (value.astraConfigurationUpdate === true)) {
+        ops.push(target.configuration ? set('astraConfigurationUpdate', true) : { op: 'unset', path: ['astraConfigurationUpdate'] })
       }
       if (target.duration !== undefined && target.duration !== (value.astraMaxDurationMs ?? 0)) {
         ops.push(target.duration ? set('astraMaxDurationMs', target.duration) : { op: 'unset', path: ['astraMaxDurationMs'] })
@@ -171,11 +180,17 @@ window.__ModuleLoader__.load({
         finally { setSaving(false); reload() }
       }
       if (mode === 'off' || incomplete) {
-        if (!incomplete && value.provider?.trim() && value.model?.trim() && !value.legacyProvider) return h('p', { style: muted }, t('generic'))
+        const preserved = value.astraConfigurationUpdate === true
+          ? h('p', { style: muted }, t('configurationPreserved')) : null
+        if (!incomplete && value.provider?.trim() && value.model?.trim() && !value.legacyProvider) {
+          return h('div', { style: { display: 'grid', gap: 10 } }, h('p', { style: muted }, t('generic')), preserved)
+        }
         const notice = !state.writable ? 'readOnly' : message === 'conflict' ? 'conflict' : incomplete ? 'incomplete' : 'inactive'
-        return h('div', { style: split },
-          h('span', { style: muted, role: 'status' }, t(notice)),
-          button(t(saving ? 'saving' : incomplete ? 'restore' : 'enable'), () => commit({}), !state.writable || saving))
+        return h('div', { style: { display: 'grid', gap: 10 } },
+          h('div', { style: split },
+            h('span', { style: muted, role: 'status' }, t(notice)),
+            button(t(saving ? 'saving' : incomplete ? 'restore' : 'enable'), () => commit({}), !state.writable || saving)),
+          preserved)
       }
       const rows = info?.rows ?? []
       const choices = rows.filter(selectable)
@@ -183,6 +198,7 @@ window.__ModuleLoader__.load({
       const provider = selected.provider ?? ''
       const model = selected.model ?? ''
       const duration = draft?.duration ?? value.astraMaxDurationMs ?? 0
+      const configuration = draft?.configuration ?? (value.astraConfigurationUpdate === true)
       const durations = new Map([[0, t('rolling')], [900000, '15' + t('minutes')], [1800000, '30' + t('minutes')]])
       for (const hours of [1, 2, 4, 8, 12, 24, 48]) durations.set(hours * 3600000, hours + t('hours'))
       if (value.astraMaxDurationMs && !durations.has(value.astraMaxDurationMs)) {
@@ -191,17 +207,21 @@ window.__ModuleLoader__.load({
       const stale = draft && draft.revision !== state.revision
       const valid = !provider || (!info?.error && choices.some(r => r.provider === provider && r.model === model))
       const disabled = !state.writable || saving || !info
+      // A failed catalog must not trap a pinned route in experimental mode.
+      const revert = mode === 'local' && value.astraConfigurationUpdate === true && !configuration &&
+        provider === value.provider && model === value.model && duration === (value.astraMaxDurationMs ?? 0)
+      const canSave = !disabled && draft && !stale && (valid || revert)
       const providers = new Map([['', t('auto')]])
       for (const r of choices) providers.set(r.provider, r.name === r.provider ? r.name : r.name + ' · ' + r.provider)
       if (!providers.has(provider)) providers.set(provider, provider)
       const models = new Map(choices.filter(r => r.provider === provider).map(r => [r.model, r.model]))
       if (provider && !models.has(model)) models.set(model, model)
-      function edit(provider, model, nextDuration = duration) {
-        setDraft({ provider, model, duration: nextDuration, revision: draft?.revision ?? state.revision })
+      function edit(provider, model, nextDuration = duration, nextConfiguration = configuration) {
+        setDraft({ provider, model, duration: nextDuration, configuration: nextConfiguration, revision: draft?.revision ?? state.revision })
         notify('')
       }
       function save() {
-        if (disabled || !valid || !draft || stale) return
+        if (!canSave) return
         return commit(draft)
       }
       const notice = stale ? 'pending' : !info ? 'loading' : info.error ? 'error' : !state.writable ? 'readOnly' :
@@ -217,13 +237,16 @@ window.__ModuleLoader__.load({
           h('span', { style: { fontSize: 13 } }, row.provider + ' / ' + row.model),
           h('span', { style: { ...muted, fontWeight: 500, ...(row.status === 'active' ? { color: 'var(--dsw-alias-label-positive, #16835c)' } : {}) } }, t(row.status)))),
         h('div', { style: muted }, t('scope')),
+        field(t('configuration'), String(configuration), [['false', t('legacyWire')], ['true', t('stableWire')]],
+          key => edit(provider, model, duration, key === 'true'), disabled),
+        h('div', { style: muted }, t('configurationHint')),
         field(t('limit'), duration, [...durations], key => edit(provider, model, Number(key)), disabled || !valid),
         h('div', { style: muted }, t('durationHint')),
         h('div', { style: split },
           h('span', { style: muted, role: 'status' }, notice && t(notice)),
           draft && h('div', { style: line },
             button(t('reset'), () => { setDraft(null); notify('') }, saving),
-            button(t(saving ? 'saving' : 'save'), save, disabled || !valid || !!stale, true))))
+            button(t(saving ? 'saving' : 'save'), save, !canSave, true))))
     }
     return {
       inject: ['slots', 'configForms', 'locale', 'remote', 'remote.models'],
