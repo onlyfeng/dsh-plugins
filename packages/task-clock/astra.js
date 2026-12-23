@@ -48,13 +48,21 @@ function withoutClockUpdates(messages, names) {
   })
 }
 
-function withoutClockTools(request, names) {
+function withoutClockTools(request, clocks, step) {
+  // Automatic targeting can include the summarizer as well as its parent.
+  // Only a matching declaration, or the active parent's own signal for an
+  // orphaned change, establishes that we can remove this name from history.
+  const parent = step?.active && step.time && step.signal === request.signal && !step.signal.aborted
+  const names = clocks.filter(clock => {
+    const tool = request.tools?.find(item => item.name === clock.name)
+    if (tool?.description != null) return tool.description === clock.description
+    return parent
+  }).map(clock => clock.name)
+  if (!names.length) return request
   const tools = request.tools?.filter(tool => !names.includes(tool.name))
-  return {
-    ...request,
-    messages: withoutClockUpdates(request.messages, names),
-    ...(tools ? { tools } : {}),
-  }
+  const messages = withoutClockUpdates(request.messages, names)
+  if (tools?.length === request.tools?.length && messages === request.messages) return request
+  return { ...request, messages, ...(tools ? { tools } : {}) }
 }
 
 // Model selection belongs to DSH. Only the return effort is ephemeral.
@@ -160,6 +168,8 @@ export function applyAstra(ctx, config) {
   const previous = new WeakMap()
   const projections = new WeakMap()
   const baselines = new WeakMap()
+  const signalSteps = new WeakMap()
+  const messageSteps = new WeakMap()
   // DSH keeps the same signal across steps, steers and model changes.
   // Only the rolling clock is route-specific.
   const limits = new WeakMap()
@@ -212,7 +222,9 @@ export function applyAstra(ctx, config) {
     const duration = active && !limits.has(signal) && restored === undefined ? config.astraMaxDurationMs : undefined
     const userID = active && step === 1 && restored === undefined && !hostRecovered
       ? decision.messages.find(message => message.source?.kind === 'user')?.id : undefined
-    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, userID, modelSelection,
+    const token = Symbol()
+    signalSteps.set(signal, token)
+    steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, userID, modelSelection, token,
       duration, expiresAt: restored !== undefined ? saved.expiresAt : limits.get(signal) })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
@@ -239,7 +251,9 @@ export function applyAstra(ctx, config) {
         baselines.set(session, saved)
       }
     } else if (event.type === 'turn/end') finish(step.agent)
-    else if (step.active && event.data.step === step.step && event.type === 'step/start') {
+    else if (event.data.step === step.step && event.type === 'step/start') {
+      step.started = true
+      if (!step.active) return
       if (step.duration) step.expiresAt = event.time + step.duration
       limits.set(step.signal, step.expiresAt)
       step.time = clock.prepare(step.agent, step.signal, event.time, step.restored, step.expiresAt)
@@ -276,7 +290,8 @@ export function applyAstra(ctx, config) {
       if (!warned) ctx.logger.warn('The pi-ai adapter is incompatible with local Astra Persistent.')
       warned = true
     },
-    plan(request, efforts) {
+    preparedStep: signal => signalSteps.get(signal),
+    plan(request, efforts, preparedStep) {
       const step = steps.get(request.sessionId)
       const local = selected(config, request)
       const admitted = step && step.route === request.provider && step.model === request.model && step.signal === request.signal &&
@@ -285,14 +300,7 @@ export function applyAstra(ctx, config) {
         throw new Error('Astra Persistent route changed during recovery. Check the selected model and effort.')
       }
       if (!efforts) {
-        // A configured summarizer can receive another model's request header.
-        // Outside our routes a name alone does not establish tool ownership.
-        if (request.purpose === 'compaction') {
-          const inherited = tools.filter(tool => request.tools?.some(item =>
-            item.name === tool.name && item.description === tool.description))
-          if (inherited.length) return { request: withoutClockTools(request, inherited.map(tool => tool.name)) }
-        }
-        return { request }
+        return { request: request.purpose === 'compaction' ? withoutClockTools(request, tools, step) : request }
       }
       if (!admitted || !step.root) {
         // The TUI sends /btw and /recap as tool-free, untagged side calls
@@ -305,16 +313,22 @@ export function applyAstra(ctx, config) {
           throw new Error('Astra Persistent requires an active DSH conversation turn')
         }
         return { request: {
-          ...withoutClockTools(request, clockNames),
+          ...withoutClockTools(request, tools, step),
           ...(local ? { reasoningEffort: side ? efforts.preferred : efforts.base } : {}),
         } }
       }
       if (!local) {
-        if (request.provider !== config.legacyProvider) {
-          step.ordinary = { key: routeKey(request), route: efforts.route, reasoningEffort: request.reasoningEffort }
-        }
-        projections.delete(request.signal)
-        return { request }
+        // One turn signal spans multiple steps. A prepared call carries its
+        // original step, and direct retries can reuse the same message array.
+        const seen = messageSteps.get(request.messages)
+        const selectedEffort = step.modelSelection.reasoningEffort
+        if (!step.started || step.active || request.provider === config.legacyProvider ||
+            (preparedStep !== undefined && preparedStep !== step.token) ||
+            (seen !== undefined && seen !== step.token) ||
+            (selectedEffort !== undefined && selectedEffort !== request.reasoningEffort)) return { request }
+        messageSteps.set(request.messages, step.token)
+        const ordinary = { key: routeKey(request), route: efforts.route, reasoningEffort: request.reasoningEffort }
+        return { request, onComplete() { step.ordinary = ordinary } }
       }
       if (!runtime.live || !step.active || !step.time) throw new Error('Astra Persistent has no active task clock')
       if (limitReached(step.expiresAt)) throw new Error(expired)
