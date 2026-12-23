@@ -61,7 +61,7 @@
         "zh": "Persistent 持续模式与任务时钟"
       },
       "dist-tags": {
-        "latest": "0.5.6"
+        "latest": "0.6.0"
       }
     },
     "@onlyfeng/dsh-image-generate": {
@@ -320,6 +320,12 @@
       "version": "0.5.6",
       "path": "packages/task-clock",
       "commit": "a096706a899a9e6219d4384689f6bcf8cee8e336"
+    },
+    {
+      "name": "@onlyfeng/dsh-task-clock",
+      "version": "0.6.0",
+      "path": "packages/task-clock",
+      "commit": "b8d901f12bf1dbc37ad841ee5a1db38093299757"
     }
   ]
 }
