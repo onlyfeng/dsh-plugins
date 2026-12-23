@@ -1,6 +1,6 @@
 {
   "name": "@onlyfeng/dsh-task-clock",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Add Persistent to compatible GPT-6.3 Astra and Astra Fast Responses routes. Set optional task time limits, interrupt waits and resume interrupted tasks. Other models can use the task clock separately.",
   "type": "module",
   "license": "MIT",
