@@ -12,9 +12,10 @@ import { profileSandbox } from './profile-sandbox.mjs'
 
 const install = process.argv[2] ?? process.env.DSH_INSTALL_DIR
 if (!install) throw new Error('Pass the installed @deepseek-ai/dsh directory.')
-const cli = resolve(install, 'lib/bin.js')
 const { name, version } = JSON.parse(readFileSync(resolve(install, 'package.json'), 'utf8'))
-assert.equal(name, '@deepseek-ai/dsh')
+const desktop = name === '@deepseek-ai/dsh-desktop-host'
+assert.ok(desktop || name === '@deepseek-ai/dsh')
+const cli = resolve(install, desktop ? 'lib/cli.js' : 'lib/bin.js')
 const source = process.argv[3] ? resolve(process.argv[3]) : fileURLToPath(new URL('../packages/task-clock', import.meta.url))
 const clock = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'))
 assert.equal(clock.name, '@onlyfeng/dsh-task-clock')
@@ -27,6 +28,7 @@ const http2 = semver.gte(clock.version, '0.5.5')
 const stable = process.env.DSH_TEST_ASTRA_CONFIGURATION_UPDATE === '1'
 const scopedTools = semver.gte(clock.version, '0.6.1')
 const overrides = semver.gte(clock.version, '0.6.2')
+const boundaries = semver.gte(clock.version, '0.6.3')
 if (stable) assert.ok(semver.gte(clock.version, '0.6.0'), 'Stable prefix verification requires task clock 0.6.0 or newer.')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
@@ -60,6 +62,11 @@ function replyItem(i, scenario, attempt, id) {
 }
 
 const server = createServer(async (req, res) => {
+  if (req.method !== 'POST' || req.url !== '/v1/responses') {
+    res.writeHead(404)
+    res.end()
+    return
+  }
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const request = {
@@ -80,6 +87,15 @@ const server = createServer(async (req, res) => {
     const group = transitions.get(scenario) ?? []
     attempt = group.push(request)
     transitions.set(scenario, group)
+    if (scenario === 'probe indexed refusal') {
+      const at = request.body.input.findIndex(item => item.type === 'configuration_update')
+      assert.ok(at >= 0)
+      const detail = { param: `input[${at}].reasoning.effort`, message: "Unsupported value: 'disabled'." }
+      // Some gateways relay a structured upstream diagnostic as their message.
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: JSON.stringify({ error: detail }) } }))
+      return
+    }
     if (scenario === 'probe failed' || scenario === 'probe rejected') {
       res.writeHead(400, { 'content-type': 'application/json' })
       const message = scenario === 'probe failed' ? 'Rejected ordinary' : 'Unsupported reasoning effort: "disabled"'
@@ -159,15 +175,15 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy', astraConfigurationUpdate: stable } }
       : { id: 'task-clock', disabled: false, config: { astraConfigurationUpdate: stable } },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
-  const env = { ...process.env, DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1' }
-  for (const key of Object.keys(env)) {
-    if (/TOKEN|SECRET|PASSWORD|API_KEY|PROXY|^DSH_PROBE_KEY$/i.test(key)) delete env[key]
-  }
-  env.DSH_PROBE_KEY = 'fixture'
-  const child = spawn(process.execPath, [cli, '--profile', 'probe', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(PATH|PATHEXT|SystemRoot|WINDIR|ComSpec|TEMP|TMP|TMPDIR|ProgramFiles(?:\(x86\))?|ProgramData|SystemDrive|PROCESSOR_ARCHITECTURE)$/i.test(key)))
+  Object.assign(env, { HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root,
+    DSH_HOME: root, DSH_TELEMETRY_DISABLED: '1', DSH_TELEMETRY_MODE: 'DISABLED', DSH_PROBE_KEY: 'fixture' })
+  if (desktop) env.ELECTRON_RUN_AS_NODE = '1'
+  const child = spawn(process.execPath, [...(desktop ? ['--expose-internals'] : []), cli, '--profile', 'probe', '--no-open', '--host', '127.0.0.1', '--port', '0'], {
     env, cwd, timeout: 60000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   })
   let log = ''
@@ -337,7 +353,9 @@ try {
       assert.equal(body.model, native ? model : model + '-fast')
       const tools = [...body.tools ?? [], ...body.input.flatMap(item => item.tools ?? [])]
       assert.deepEqual(tools.map(tool => tool.name).sort(), ['clock_curr_time', 'read_file'])
-      assert.equal(tools.find(tool => tool.name === 'clock_curr_time').description, 'external')
+      const external = tools.find(tool => tool.name === 'clock_curr_time')
+      if (boundaries) assert.ok(external.parameters.properties.source)
+      else assert.equal(external.description, 'external')
       if (native) {
         const activation = body.input.findIndex(item => item.tools?.some(tool => tool.name === 'clock_curr_time'))
         const firstUser = body.input.findIndex(item => item.role === 'user')
@@ -374,7 +392,14 @@ try {
       assert.equal(next.reasoning.effort, 'high')
       assert.equal(next.input.filter(item => item.type === 'configuration_update').length, 1)
     }
-    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries + overrideCases + middlewareCases)
+    if (boundaries) {
+      cases('indexed refusal', 1)
+      const [retried] = cases('stable boundaries', 1)
+      assert.deepEqual(retried.input.filter(item => item.type === 'configuration_update').map(item => item.reasoning.effort), ['disabled'])
+      const tools = [...retried.tools ?? [], ...retried.input.flatMap(item => item.tools ?? [])]
+      assert.deepEqual(tools.filter(tool => tool.name.startsWith('clock_')).map(tool => tool.name), ['clock_curr_time'])
+    }
+    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries + overrideCases + middlewareCases + (boundaries ? 2 : 0))
     if (!skipInherited) {
       const [compact] = cases('compaction', 1, 'other')
       const declared = [...compact.tools ?? [], ...compact.input.flatMap(item => item.tools ?? [])]

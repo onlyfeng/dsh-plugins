@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { createClock, createTools, expired, limitReached, untilCheck } from './clock.js'
 import { projectPersistent } from './projection.js'
 import { intercept, isAstra, persistent, selected, targeted } from './astra-adapter.js'
@@ -48,17 +49,22 @@ function withoutClockUpdates(messages, names) {
   })
 }
 
+function ownsDeclaration(request, clock, parent) {
+  const declarations = request.tools?.filter(tool => tool.name === clock.name)
+  if (!declarations?.length) return parent
+  return declarations.every(tool =>
+    (tool.description == null || tool.description === clock.description) &&
+    (tool.parameters === undefined || isDeepStrictEqual(tool.parameters, clock.parameters)) &&
+    (parent || (tool.description === clock.description && tool.parameters !== undefined)))
+}
+
 function withoutClockTools(request, clocks, step) {
-  // Automatic targeting can include the summarizer as well as its parent.
-  // Only a matching declaration, or the active parent's own signal for an
-  // orphaned change, establishes that we can remove this name from history.
-  const parent = step?.active && step.time && step.signal === request.signal && !step.signal.aborted
-  const names = clocks.filter(clock => {
-    if (parent && !step.clocks.includes(clock)) return false
-    const tool = request.tools?.find(item => item.name === clock.name)
-    if (tool?.description != null) return tool.description === clock.description
-    return parent
-  }).map(clock => clock.name)
+  // Only a live parent can identify a tool change by name alone. A detached
+  // summary needs a matching declaration, even when its session is known.
+  const parent = !!(step?.active && step.started && step.time && step.signal === request.signal &&
+    !step.signal.aborted && !limitReached(step.expiresAt))
+  const names = clocks.filter(clock => ownsDeclaration(request, clock, parent && step.clocks.includes(clock)))
+    .map(clock => clock.name)
   if (!names.length) return request
   const tools = request.tools?.filter(tool => !names.includes(tool.name))
   const messages = withoutClockUpdates(request.messages, names)
@@ -159,10 +165,37 @@ export function applyAstra(ctx, config) {
   // A nearer agent scope can shadow even an identical schema. The host
   // captures the executable definitions before projecting them to JSON.
   const assemblies = new WeakMap()
+  // A summary can run after turn/end using the last request header. Keep only
+  // its clock definitions until this agent is disposed or its scope changes.
+  const clockScopes = new Map()
+  const agentScopes = new WeakMap()
+  function inspectClocks(get) {
+    const owned = [], shadowed = []
+    for (const clock of tools) {
+      const entry = get(clock.name)
+      if (entry === clock) owned.push(clock)
+      else if (entry) shadowed.push(clock)
+    }
+    return { owned, shadowed }
+  }
+  function capture(agent, signal) {
+    const { owned, shadowed } = assemblies.get(signal) ?? inspectClocks(name => ctx.tools.get?.(name, agent))
+    // A route can replay an old declaration after an ordinary step has hidden
+    // the clocks. An explicit replacement in this agent's scope takes priority.
+    const previous = agentScopes.get(agent)?.clocks
+    const summaryClocks = tools.filter(clock => owned.includes(clock) ||
+      (previous?.includes(clock) && !shadowed.includes(clock)))
+    return { clocks: owned, summaryClocks, hasShadow: shadowed.length > 0 }
+  }
+  function rememberScope(agent, clocks) {
+    const record = { clocks }
+    agentScopes.set(agent, record)
+    clockScopes.set(agent.session.id, record)
+  }
   ctx.systemPrompt.tools(({ signal, scope, toolStep }) => {
     if (signal && toolStep && toolStep.agent === scope) {
       const entries = toolStep.declarations
-      assemblies.set(signal, tools.filter(clock => !entries.some(item => item.name === clock.name && item !== clock)))
+      assemblies.set(signal, inspectClocks(name => entries.find(tool => tool.name === name)))
     }
     return { schemas: [] }
   })
@@ -222,6 +255,10 @@ export function applyAstra(ctx, config) {
       message.source?.kind === 'session-auto-resume')
     if (!active || hostRecovered || restored !== undefined) projections.delete(signal)
     if (decision.kind === 'reject' || !targeted(config, route, model)) {
+      if (decision.kind !== 'reject') {
+        const scope = capture(agent, signal)
+        if (scope.hasShadow || clockScopes.has(agent.session.id)) rememberScope(agent, scope.summaryClocks)
+      }
       finish(agent)
       return decision
     }
@@ -235,7 +272,7 @@ export function applyAstra(ctx, config) {
     const token = Symbol()
     signalSteps.set(signal, token)
     steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, userID, modelSelection, token,
-      clocks: assemblies.get(signal) ?? tools, issued: 0, accepted: 0,
+      ...capture(agent, signal), issued: 0, accepted: 0,
       duration, expiresAt: restored !== undefined ? saved.expiresAt : limits.get(signal) })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
@@ -270,6 +307,7 @@ export function applyAstra(ctx, config) {
     } else if (event.type === 'turn/end') finish(step.agent)
     else if (event.data.step === step.step && event.type === 'step/start') {
       step.started = true
+      if (step.active || step.hasShadow || clockScopes.has(session.id)) rememberScope(step.agent, step.summaryClocks)
       if (!step.active) return
       if (step.duration) step.expiresAt = event.time + step.duration
       limits.set(step.signal, step.expiresAt)
@@ -281,7 +319,11 @@ export function applyAstra(ctx, config) {
   }, { global: true })
   ctx.on('agent/inbox/inserted', ({ agent }) => clock.interrupt(agent))
   ctx.on('agent/status', ({ agent, status }) => { if (status === 'idle') finish(agent) })
-  ctx.on('agent/disposed', ({ agent }) => finish(agent))
+  ctx.on('agent/disposed', ({ agent }) => {
+    if (clockScopes.get(agent.session.id) === agentScopes.get(agent)) clockScopes.delete(agent.session.id)
+    agentScopes.delete(agent)
+    finish(agent)
+  })
   ctx.tools.guard(({ agent, toolStep }) => {
     if (agent && toolStep && limitReached(find(agent)?.time?.expiresAt)) return expired
   })
@@ -316,8 +358,11 @@ export function applyAstra(ctx, config) {
       if (admitted && step.restored !== undefined && (!efforts || !local || !runtime.supports(request))) {
         throw new Error('Astra Persistent route changed during recovery. Check the selected model and effort.')
       }
+      // Unknown sessions on another route may use an identical external tool.
+      const clocks = step?.summaryClocks ?? clockScopes.get(request.sessionId)?.clocks ??
+        (targeted(config, request.provider, request.model) ? tools : [])
       if (!efforts) {
-        return { request: request.purpose === 'compaction' ? withoutClockTools(request, tools, step) : request }
+        return { request: request.purpose === 'compaction' ? withoutClockTools(request, clocks, step) : request }
       }
       if (!admitted || !step.root) {
         // The TUI sends /btw and /recap as tool-free, untagged side calls
@@ -330,7 +375,7 @@ export function applyAstra(ctx, config) {
           throw new Error('Astra Persistent requires an active DSH conversation turn')
         }
         return { request: {
-          ...withoutClockTools(request, tools, step),
+          ...withoutClockTools(request, clocks, step),
           ...(local ? { reasoningEffort: side ? efforts.preferred : efforts.base } : {}),
         } }
       }
@@ -367,8 +412,7 @@ export function applyAstra(ctx, config) {
       } }
     },
     project(request, efforts, step) {
-      const clocks = step.clocks.filter(clock => !request.tools?.some(tool =>
-        tool.name === clock.name && tool.description != null && tool.description !== clock.description))
+      const clocks = step.clocks.filter(clock => ownsDeclaration(request, clock, true))
       const guidance = instructions(request, tools, clocks)
       const previousProjection = projections.get(request.signal)
       const retained = previousProjection?.turn === step.turn ? previousProjection : undefined
@@ -386,10 +430,29 @@ export function applyAstra(ctx, config) {
         content: (renewed, first) => first === false && !renewed
           ? tick(step.time) : reminder(step.time, renewed, first ? guidance : undefined),
       })
-      projections.set(request.signal, projected.state)
+      // Requests built from the same prefix can reach the provider in either order.
+      // Compare siblings even if the first response has already been extended by another request.
+      if (!step.projectionBatch || step.projectionBatch.previous !== previousProjection) {
+        step.projectionBatch = { previous: previousProjection }
+      }
+      const batch = step.projectionBatch
+      let submitted = false
+      const commit = () => {
+        if (submitted) return
+        submitted = true
+        if (find(step.agent) !== step || !step.started || !step.active || step.signal.aborted) return
+        const current = projections.get(request.signal)
+        if (current === previousProjection) {
+          batch.first = projected.state
+          projections.set(request.signal, projected.state)
+        } else if (current?.configurationUpdate && !isDeepStrictEqual(batch.first, projected.state)) {
+          // Both requests were submitted. Their digests or clock projections disagree.
+          projections.set(request.signal, { turn: step.turn, configurationUpdate: false })
+        }
+      }
       if (!projected.state.configurationUpdate) {
         const system = [request.system, guidance].filter(Boolean).join('\n\n')
-        return { projection: Object.freeze({ configurationUpdate: false }),
+        return { commit, projection: Object.freeze({ configurationUpdate: false }),
           request: { ...request, system, messages: projected.messages } }
       }
       const projection = Object.freeze({
@@ -401,7 +464,7 @@ export function applyAstra(ctx, config) {
         deferredTools: Object.freeze(clocks.filter(tool => request.tools?.some(item => item.name === tool.name && item.deferLoading) &&
           declared(request, tool.name)).map(tool => tool.name)),
       })
-      return { projection, request: { ...request, messages: projected.messages } }
+      return { commit, projection, request: { ...request, messages: projected.messages } }
     },
   }
   // DSH checks conflicts and validates allow lists against the unscoped
@@ -425,6 +488,7 @@ export function applyAstra(ctx, config) {
     runtime.live = false
     for (const step of steps.values()) clearTimeout(step.retryTimer)
     steps.clear()
+    clockScopes.clear()
     clock.dispose()
   })
 }

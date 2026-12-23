@@ -60,8 +60,9 @@ class PiAiAdapter {
         tools: request.tools?.filter(tool => !tool.deferLoading),
       }
       for await (const chunk of profile.piProvider.streamSimple(entry, context, {
-        reasoning: request.reasoningEffort, sessionId: request.sessionId, onPayload: request.onPayload,
+        reasoning: request.reasoningEffort, sessionId: request.sessionId, onPayload: request.onPayload, onResponse: request.onResponse,
       })) yield chunk
+      if (request.failure) yield { type: 'finish', reason: { kind: 'error', failure: request.failure } }
       return
     }
     yield { request, wire: entry.thinkingLevelMap[request.reasoningEffort], baseURL: profile.baseURL }
@@ -758,6 +759,150 @@ test('automatic compaction distinguishes an external Astra tool from a parent cl
   }
 })
 
+test('a detached summary honors the captured tool scope after the parent stops', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+  for (const astraConfigurationUpdate of [false, true]) for (const stop of ['expire', 'step/end', 'retire', 'turn/end']) {
+    const { hooks, raw, adapter, agent, step } = host({ ...config, astraConfigurationUpdate, astraMaxDurationMs: 100 })
+    const subject = agent(stop)
+    const [read, sleep] = hooks.tools.getAll(subject)
+    subject.declarations = [{ ...read, execute: async () => 'external' }, sleep]
+    const req = await step(subject, active, Date.now())
+    const [external, own] = structuredClone(req.tools)
+    const change = { role: 'developer', content: [
+      { type: 'tool-removal', toolName: read.name }, { type: 'tool-addition', toolName: sleep.name },
+    ] }
+    const externalChange = { ...change, content: [change.content[0]] }
+    const history = { role: 'assistant', content: [{ type: 'tool-call', name: sleep.name }] }
+    const input = { ...req, model: 'summary', purpose: 'compaction', reasoningEffort: 'high',
+      tools: [], messages: [change, history] }
+    assert.deepEqual((await call(adapter, input)).request.messages, [externalChange, history])
+    const detached = { ...input, signal: new AbortController().signal }
+    const prepared = await adapter.prepareCall(detached.provider, detached.model, detached.signal)
+    if (stop === 'expire') t.mock.timers.tick(100)
+    else if (stop === 'retire') {
+      raw.model = config.model + '-fast'
+      hooks['loader/volatile-update']()
+    } else {
+      hooks['session/event'](subject.session, { type: stop, data: { turn: 1, step: 1 } })
+      if (stop === 'turn/end') hooks['agent/status']({ agent: subject, status: 'idle' })
+    }
+    for (const source of [adapter, prepared]) {
+      const send = async req => (await Array.fromAsync(source.stream(req)))[0].request
+      for (const update of [input, detached]) {
+        for (const tools of [[], [{ name: sleep.name }], [{ name: sleep.name, description: sleep.description }],
+          [{ ...own, parameters: { type: 'string' } }]]) {
+          const ambiguous = { ...update, tools }
+          assert.equal(await send(ambiguous), ambiguous, stop)
+        }
+        const confirmed = await send({ ...update, tools: [external, own] })
+        assert.deepEqual(confirmed.tools, [external], stop)
+        assert.deepEqual(confirmed.messages, [externalChange, history], stop)
+      }
+    }
+    hooks['agent/disposed']({ agent: subject })
+    const orphan = { ...detached, tools: [external, own] }
+    assert.equal((await call(adapter, orphan)).request, orphan)
+    hooks.dispose()
+  }
+})
+
+test('disposing an old agent cannot discard a replacement agent’s clock ownership', async () => {
+  const { hooks, adapter, agent, step } = host()
+  const old = agent('reused'), next = agent('reused')
+  const end = subject => hooks['session/event'](subject.session, { type: 'turn/end', data: { turn: 1 } })
+  await step(old)
+  end(old)
+  const [read, sleep] = hooks.tools.getAll(next)
+  next.declarations = [{ ...read, execute: async () => 'external' }, sleep]
+  const req = await step(next)
+  end(next)
+  hooks['agent/disposed']({ agent: old })
+  const changes = req.tools.map(tool => ({ type: 'tool-addition', toolName: tool.name }))
+  for (const model of [config.model, 'summary']) {
+    const input = { ...req, model, purpose: 'compaction', signal: new AbortController().signal,
+      reasoningEffort: 'high', messages: [{ role: 'developer', content: changes }] }
+    const result = (await call(adapter, input)).request
+    assert.deepEqual(result.tools, [req.tools[0]])
+    assert.deepEqual(result.messages, [{ role: 'developer', content: [changes[0]] }])
+  }
+  hooks['agent/disposed']({ agent: next })
+  hooks.dispose()
+})
+
+test('ordinary steps can replay a previously owned clock and can replace it with an external tool', async () => {
+  for (const model of [config.model, 'other']) {
+    const { hooks, adapter, agent, step } = host()
+    const subject = agent('history')
+    const [read] = hooks.tools.getAll(subject)
+    const persistent = await step(subject)
+    const end = () => hooks['session/event'](subject.session, { type: 'turn/end', data: { turn: 1 } })
+    end()
+    const selection = { ...normal, model }
+    subject.model.select(selection)
+    subject.declarations = [{ ...read, execute: async () => 'external' }]
+    const ordinary = await step(subject, selection)
+    const changes = persistent.tools.map(tool => ({ type: 'tool-removal', toolName: tool.name }))
+    const input = { ...ordinary, model: 'summary', purpose: 'compaction', signal: new AbortController().signal,
+      messages: [{ role: 'developer', content: changes }], tools: structuredClone(persistent.tools) }
+    for (const afterEnd of [false, true]) {
+      if (afterEnd) end()
+      const result = (await call(adapter, input)).request
+      assert.deepEqual(result.tools, [persistent.tools[0]])
+      assert.deepEqual(result.messages, [{ role: 'developer', content: [changes[0]] }])
+      const bare = { ...input, tools: [] }
+      assert.equal((await call(adapter, bare)).request, bare)
+    }
+    hooks.dispose()
+  }
+})
+
+test('a first ordinary step remembers its same-schema external tool for a later summary', async () => {
+  for (const model of [config.model, 'other']) {
+    const { hooks, adapter, agent, step } = host()
+    const selection = { ...normal, model }
+    const subject = agent('ordinary', selection)
+    const [read] = hooks.tools.getAll()
+    subject.declarations = [{ ...read, execute: async () => 'external' }]
+    const req = await step(subject, selection)
+    const input = { ...req, model: config.model, signal: new AbortController().signal, purpose: 'compaction',
+      tools: structuredClone(req.tools), messages: [{ role: 'developer', content: [{ type: 'tool-addition', toolName: read.name }] }] }
+    for (const afterEnd of [false, true]) {
+      if (afterEnd) hooks['session/event'](subject.session, { type: 'turn/end', data: { turn: 1 } })
+      const known = (await call(adapter, input)).request
+      assert.equal(known.tools, input.tools)
+      assert.equal(known.messages, input.messages)
+      const unknown = (await call(adapter, { ...input, sessionId: 'unknown' })).request
+      assert.deepEqual(unknown.tools, [])
+      assert.deepEqual(unknown.messages, [])
+    }
+    hooks.dispose()
+  }
+})
+
+test('an unknown session on a target route needs a complete clock declaration', async () => {
+  const { hooks, adapter } = host()
+  const [read] = hooks.tools.getAll()
+  const change = { role: 'developer', content: [{ type: 'tool-addition', toolName: read.name }] }
+  const schema = { name: read.name, description: read.description, parameters: structuredClone(read.parameters) }
+  const input = { ...normal, sessionId: 'unknown', purpose: 'compaction',
+    signal: new AbortController().signal, messages: [change] }
+  const foreign = { ...schema, parameters: { type: 'string' } }
+  for (const tools of [[], [{ name: read.name }], [{ name: read.name, description: read.description }], [foreign],
+    [schema, foreign]]) {
+    const request = { ...input, tools }
+    const result = (await call(adapter, request)).request
+    assert.equal(result.tools, tools)
+    assert.equal(result.messages, input.messages)
+  }
+  const request = { ...input, tools: [schema] }
+  const confirmed = (await call(adapter, request)).request
+  assert.deepEqual(confirmed.tools, [])
+  assert.deepEqual(confirmed.messages, [])
+  const unrelated = { ...request, model: 'summary' }
+  assert.equal((await call(adapter, unrelated)).request, unrelated)
+  hooks.dispose()
+})
+
 test('previous steps and abandoned ordinary streams cannot replace a completed effort', async () => {
   for (const variant of ['old', 'prepared', 'unused', 'unused-prepared', 'partial', 'failed', 'retry']) {
     const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
@@ -796,7 +941,7 @@ test('previous steps and abandoned ordinary streams cannot replace a completed e
 test('agent-local tools keep their ordinary declaration and never receive clock guidance', async () => {
   for (const astraConfigurationUpdate of [false, true]) for (const toolPrefix of ['clock', 'custom']) {
     const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate, toolPrefix })
-    for (const variant of ['scope', 'description', 'both', 'deferred']) {
+    for (const variant of ['scope', 'description', 'parameters', 'both', 'deferred']) {
       const subject = agent(variant)
       const [read, sleep] = hooks.tools.getAll(subject)
       const external = { ...read, execute: async () => 'external' }
@@ -804,6 +949,7 @@ test('agent-local tools keep their ordinary declaration and never receive clock 
       if (variant === 'both') subject.declarations = [external, { ...sleep }]
       const request = await step(subject)
       if (variant === 'description' || variant === 'deferred') request.tools[0].description = 'External inventory lookup'
+      if (variant === 'parameters') request.tools[0].parameters = { type: 'string' }
       if (variant === 'deferred') {
         request.tools[0].deferLoading = true
         request.messages.push({ role: 'developer', content: [{ type: 'tool-addition', toolName: read.name }] })
@@ -849,6 +995,157 @@ test('constructing a Persistent stream does not commit a prefix or latch a fallb
     if (first) hooks['agent/status']({ agent: subject, status: 'idle' })
     else hooks['session/event'](subject.session, { type: 'step/end', data: { turn: 1, step: 1 } })
     await assert.rejects(Array.fromAsync(pending), /active|step/)
+    hooks.dispose()
+  }
+})
+
+test('a payload failure cannot commit a Stable prefix or a Standard fallback', async () => {
+  for (const prepared of [false, true]) for (const candidate of ['prefix', 'fallback', 'fallback-after-prefix']) {
+    for (const failure of ['throw', 'error', 'aborted']) {
+      const { hooks, adapter, agent, step, routes } = host({ ...config, astraConfigurationUpdate: true })
+      const provider = routes.get(active.provider).piProvider
+      const serialize = provider.streamSimple
+      provider.streamSimple = async function* (model, context, options) {
+        try { yield* serialize.call(this, model, context, options) } catch (error) {
+          if (failure === 'throw') throw error
+          // pi-ai maps local payload exceptions to these same terminal chunks before fetch.
+          yield { type: 'usage', usage: {} }
+          yield { type: 'finish', reason: { kind: failure, failure: { code: 'PI_AI_ERROR', message: error.message } } }
+        }
+      }
+      const request = { ...await step(agent('rejected')), finalPayload: true }
+      const source = prepared ? await adapter.prepareCall(request.provider, request.model, request.signal) : adapter
+      if (candidate === 'fallback-after-prefix') {
+        const [first] = await Array.fromAsync(source.stream(request))
+        assert.equal(first.body.input[0].type, 'configuration_update')
+      }
+      const [user] = request.messages
+      const stream = source.stream({ ...request, messages: candidate === 'prefix' ? [{ ...user, content: [] }] : [],
+        onPayload() {
+          if (failure === 'throw') throw new Error('rejected by payload hook')
+          return { input: null }
+        } })
+      if (failure === 'throw') await assert.rejects(Array.fromAsync(stream), /rejected by payload hook/)
+      else {
+        const [usage, finish] = await Array.fromAsync(stream)
+        assert.equal(usage.type, 'usage')
+        assert.equal(finish.reason.kind, failure)
+        assert.match(finish.reason.failure.message, /unexpected Responses payload/)
+      }
+      const [retry] = await Array.fromAsync(source.stream(request))
+      assert.equal(retry.body.input[0].type, 'configuration_update')
+      hooks.dispose()
+    }
+  }
+})
+
+test('a submitted fallback latches even when the only output is an error finish', async () => {
+  for (const prepared of [false, true]) for (const response of ['http-error', 'sse-error']) {
+    const { hooks, adapter, agent, step, routes } = host({ ...config, astraConfigurationUpdate: true })
+    const provider = routes.get(active.provider).piProvider
+    const serialize = provider.streamSimple
+    let fail = true
+    provider.streamSimple = async function* (model, context, options) {
+      for await (const chunk of serialize.call(this, model, context, options)) {
+        if (!fail) { yield chunk; continue }
+        assert.equal(chunk.body.reasoning.effort, 'disabled')
+        if (response === 'sse-error') await options.onResponse?.({ status: 200, headers: {} }, model)
+        yield { type: 'usage', usage: {} }
+        yield { type: 'finish', reason: { kind: 'error', failure: {
+          code: 'PI_AI_ERROR', message: 'gateway error', ...(response === 'http-error' ? { status: 400 } : {}),
+        } } }
+      }
+    }
+    const request = { ...await step(agent('submitted')), finalPayload: true }
+    const source = prepared ? await adapter.prepareCall(request.provider, request.model, request.signal) : adapter
+    let observed = 0
+    const [usage, finish] = await Array.fromAsync(source.stream({ ...request, messages: [],
+      onResponse(response, model) {
+        assert.equal(response.status, 200)
+        assert.equal(model.id, request.model)
+        observed++
+      } }))
+    assert.equal(usage.type, 'usage')
+    assert.equal(finish.reason.kind, 'error')
+    assert.equal(observed, response === 'sse-error' ? 1 : 0)
+    fail = false
+    const [retry] = await Array.fromAsync(source.stream(request))
+    assert.equal(retry.body.reasoning.effort, 'disabled')
+    hooks.dispose()
+  }
+})
+
+test('two overlapping submissions retain the fallback in either response order', async () => {
+  for (const prepared of [false, true]) for (const delayedFallback of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const request = { ...await step(agent('overlap-retry')), finalPayload: true }
+    const source = prepared ? await adapter.prepareCall(request.provider, request.model, request.signal) : adapter
+    const fallback = { ...request, messages: [] }
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers()
+    const delayed = Array.fromAsync(source.stream({ ...(delayedFallback ? fallback : request),
+      async onPayload(body) { entered.resolve(); await gate.promise; return body } }))
+    await entered.promise
+    try {
+      const [first] = await Array.fromAsync(source.stream(delayedFallback ? request : fallback))
+      assert.equal(first.body.reasoning.effort, delayedFallback ? 'medium' : 'disabled')
+    } finally { gate.resolve() }
+    const [last] = await delayed
+    assert.equal(last.body.reasoning.effort, delayedFallback ? 'disabled' : 'medium')
+    const [retry] = await Array.fromAsync(source.stream(request))
+    assert.equal(retry.body.reasoning.effort, 'disabled')
+    hooks.dispose()
+  }
+})
+
+test('concurrent Stable submissions retain an identical prefix and latch Standard for conflicting tool declarations', async () => {
+  for (const prepared of [false, true]) for (const same of [false, true]) for (const smallerFirst of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const request = { ...await step(agent('parallel-stable')), finalPayload: true }
+    const smaller = { ...request, tools: request.tools.slice(0, 1) }
+    const first = smallerFirst ? smaller : request
+    const second = same ? first : smallerFirst ? request : smaller
+    const source = prepared ? await adapter.prepareCall(request.provider, request.model, request.signal) : adapter
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers()
+    const delayed = Array.fromAsync(source.stream({ ...second,
+      async onPayload(body) { entered.resolve(); await gate.promise; return body } }))
+    await entered.promise
+    const next = { ...first, messages: [...first.messages, { role: 'assistant', content: [] }] }
+    try {
+      // A later request can already have extended the first submitted branch before the sibling responds.
+      for (const candidate of [first, next]) {
+        const [sent] = await Array.fromAsync(source.stream(candidate))
+        assert.equal(sent.body.input[0].type, 'configuration_update')
+      }
+    } finally { gate.resolve() }
+    const [last] = await delayed
+    assert.equal(last.body.input[0].type, 'configuration_update')
+    const [retry] = await Array.fromAsync(source.stream(next))
+    assert.equal(retry.body.reasoning.effort, same ? 'medium' : 'disabled')
+    hooks.dispose()
+  }
+})
+
+test('a fallback response from a retired step cannot replace the live projection on its signal', async () => {
+  for (const prepared of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const subject = agent('retired-step'), controller = new AbortController()
+    const first = { ...await step(subject, active, 0, controller), finalPayload: true }
+    const source = prepared ? await adapter.prepareCall(first.provider, first.model, first.signal) : adapter
+    const [initial] = await Array.fromAsync(source.stream(first))
+    assert.equal(initial.body.input[0].type, 'configuration_update')
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers()
+    const delayed = Array.fromAsync(source.stream({ ...first, messages: [],
+      async onPayload(body) { entered.resolve(); await gate.promise; return body } }))
+    await entered.promise
+    const next = { ...await step(subject, active, 1000, controller, 2), finalPayload: true }
+    try {
+      const [current] = await Array.fromAsync(adapter.stream(next))
+      assert.equal(current.body.input[0].type, 'configuration_update')
+    } finally { gate.resolve() }
+    const [late] = await delayed
+    assert.equal(late.body.reasoning.effort, 'disabled')
+    const [retry] = await Array.fromAsync(adapter.stream(next))
+    assert.equal(retry.body.input[0].type, 'configuration_update')
     hooks.dispose()
   }
 })
@@ -965,6 +1262,53 @@ test('a new endpoint behind the same provider and model invalidates the previous
   reload(profiles())
   assert.equal(await effort(3), 'disabled')
   hooks.dispose()
+})
+
+test('Stable checks the captured endpoint and tool capabilities before the first provider read', async () => {
+  for (const change of ['profile replacement', 'profile endpoint', 'model endpoint', 'declarations']) {
+    for (const timing of ['prepared', 'prepared iterator', 'direct iterator']) {
+      const { hooks, adapter, agent, step, routes, reload } = host({ ...config, astraConfigurationUpdate: true })
+      const profile = routes.get(active.provider), [model] = profile.piProvider.getModels()
+      const newURL = 'https://replacement.example/v1'
+      if (change === 'model endpoint') model.baseUrl = profile.baseURL
+      model.compat = { supportsAdditionalTools: true }
+      let calls = 0
+      function observe(profile) {
+        const serialize = profile.piProvider.streamSimple
+        profile.piProvider.streamSimple = function (...args) { calls++; return serialize.apply(this, args) }
+      }
+      observe(profile)
+      const request = { ...await step(agent(change + timing)), finalPayload: true }
+      const source = timing === 'direct iterator' ? adapter : await adapter.prepareCall(request.provider, request.model, request.signal)
+      const held = timing === 'prepared' ? undefined : source.stream(request)
+      if (change === 'profile replacement') {
+        const next = profiles(newURL)
+        next.get(active.provider).piProvider.getModels()[0].compat = { ...model.compat }
+        observe(next.get(active.provider))
+        reload(next)
+      } else if (change === 'profile endpoint') profile.baseURL = newURL
+      else if (change === 'model endpoint') model.baseUrl = newURL
+      else model.compat.supportsAdditionalTools = false
+
+      await assert.rejects(Array.fromAsync(held ?? source.stream(request)), /route changed/i)
+      assert.equal(calls, 0)
+      // A rejected iterator must leave the prefix available to a freshly captured call.
+      for (const fresh of [adapter, await adapter.prepareCall(request.provider, request.model, request.signal)]) {
+        const [result] = await Array.fromAsync(fresh.stream({ ...request, onPayload(body, resolved) {
+          if (change === 'model endpoint') assert.equal(resolved.baseUrl, newURL)
+          assert.equal(resolved.compat.supportsAdditionalTools, change !== 'declarations')
+          return body
+        } }))
+        assert.equal(result.body.input[0].type, 'configuration_update')
+        if (change.startsWith('profile')) {
+          const [sent] = await Array.fromAsync(fresh.stream({ ...request, finalPayload: false }))
+          assert.equal(sent.baseURL, newURL)
+        }
+      }
+      assert.equal(calls, 2)
+      hooks.dispose()
+    }
+  }
 })
 
 test('switching endpoints between turns cannot reuse an ordinary effort from the old gateway', async () => {
@@ -1440,6 +1784,42 @@ test('only an explicit disabled-effort 400 gets a hint, with original details an
     assert.equal(failure.message, message)
   }
   hooks.dispose()
+})
+
+test('an indexed 400 must refer to the update in this serialized Stable request', async () => {
+  for (const mode of ['standard', 'stable', 'fallback']) for (const prepared of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: mode !== 'standard' })
+    const req = await step(agent('indexed'))
+    const source = prepared ? await adapter.prepareCall(req.provider, req.model, req.signal) : adapter
+    const user = mode === 'fallback' ? { ...req.messages[0], id: 'unrelated' } : req.messages[0]
+    const messages = [{ role: 'assistant', content: [{ type: 'text', text: 'history' }] }, user]
+    const param = 'input[2].reasoning.effort', message = "Unsupported value: 'disabled'."
+    for (const [detail, expected] of [
+      [{ error: { param, message } }, mode === 'stable'],
+      [{ message: JSON.stringify({ error: { param, message } }) }, mode === 'stable'],
+      [{ param: 'tool_choice', message: JSON.stringify({ error: { param, message } }) }, false],
+      [{ message: JSON.stringify({ echoed: { error: { param, message } } }) }, false],
+      [{ param, error: { param, message } }, mode === 'stable'],
+      [{ param: 'input[1].reasoning.effort', message }, false],
+      [{ param: param + '.default', message }, false],
+      [{ param: 'input[2].tool_choice', error: { param, message } }, false],
+      [{ param: 'reasoning.effort', error: { param, message } }, false],
+      [{ param, error: { param: 'reasoning.effort', message } }, false],
+      [{ param, message: "Unsupported value: 'disabled' is not supported for 'tool_choice'." }, false],
+    ]) {
+      const failure = Object.freeze({ status: 400, message: JSON.stringify(detail) })
+      const chunks = await Array.fromAsync(source.stream({ ...req, messages, failure, finalPayload: true,
+        onPayload(body) {
+          body.input.unshift({ role: 'system', content: 'host prefix' })
+        } }))
+      assert.equal(chunks.length, 2)
+      assert.equal(chunks[0].body.input.findIndex(item => item.type === 'configuration_update'), mode === 'stable' ? 2 : -1)
+      const result = chunks[1].reason.failure
+      if (expected) assert.ok(result.message.startsWith(failure.message + '\nAstra Persistent requires'))
+      else assert.equal(result, failure)
+    }
+    hooks.dispose()
+  }
 })
 
 test('a conflicting field in a disabled-value error overrides the effort hint', async () => {

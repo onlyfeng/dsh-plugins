@@ -67,7 +67,7 @@ async function checkReplay(ctx, path, native = false) {
   } finally { await handle.dispose() }
 }
 
-async function switchCheck(ctx) {
+async function switchCheck(ctx, boundaries) {
   const path = { ...route, provider: 'transition' }
   await checkReplay(ctx, path)
   const implicit = await ctx.agents.create({
@@ -86,6 +86,10 @@ async function switchCheck(ctx) {
   try {
     const { agent } = fresh
     assert.match(await rejected(ctx, agent, 'probe rejected'), /Unsupported reasoning effort[\s\S]*disable astraConfigurationUpdate/)
+    if (boundaries) {
+      const error = await rejected(ctx, agent, 'probe indexed refusal')
+      assert.match(error, /input\[\d+\]\.reasoning\.effort[\s\S]*disable astraConfigurationUpdate/)
+    }
     assert.equal(agent.model.current().reasoningEffort, 'persistent')
     let lift
     const off = ctx.on('session/event', (session, event) => {
@@ -236,12 +240,15 @@ async function settingsCheck(ctx) {
 
 // Model a summary of another tool registry's history. An external tool can
 // reuse a clock name, while the other clock still belongs to this plugin.
-async function checkSummaryTools(ctx, provider, model, label) {
+async function checkSummaryTools(ctx, provider, model, label, boundaries) {
   const parameters = { type: 'object', properties: {}, additionalProperties: false }
   const base = { name: 'read_file', description: 'Read a file', parameters }
-  const external = { name: 'clock_curr_time', description: 'external', parameters }
-  const { name, description } = ctx.tools.get('clock_sleep')
-  const additions = [external, { name, description, parameters }]
+  const read = ctx.tools.get('clock_curr_time')
+  const external = boundaries ? { name: read.name, description: read.description,
+    parameters: { ...parameters, properties: { source: { type: 'string' } } } }
+    : { name: 'clock_curr_time', description: 'external', parameters }
+  const { name, description, parameters: sleepParameters } = ctx.tools.get('clock_sleep')
+  const additions = [external, { name, description, parameters: sleepParameters }]
   const update = { role: 'developer', id: randomUUID(), source: { kind: 'tool-registry' },
     content: additions.map(tool => ({ type: 'tool-addition', toolName: tool.name })) }
   const stream = ctx.llm.stream({
@@ -306,16 +313,65 @@ async function checkOrdinaryRetry(ctx) {
   } finally { dispose(); await handle.dispose() }
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, exerciseSettings }) {
+async function checkStableBoundaries(ctx) {
+  const path = { ...selection, provider: 'transition' }
+  const handle = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: path,
+  })
+  const adapter = ctx.llm.adapters.get(path.provider).adapter
+  const pi = adapter.config.profiles().get(path.provider).piProvider
+  const model = pi.getModels().find(item => item.id === path.model)
+  const compat = Object.getOwnPropertyDescriptor(model, 'compat')
+  const serialize = pi.streamSimple
+  let invalidate = false, checked = false
+  // Exercise the actual pi-ai payload hook before it attempts HTTP.
+  pi.streamSimple = function (model, context, options) {
+    if (!invalidate) return serialize.call(this, model, context, options)
+    invalidate = false
+    return serialize.call(this, model, context, { ...options,
+      onPayload: (body, target) => options.onPayload({ ...body, truncation: 'auto' }, target),
+    })
+  }
+  const off = ctx.on('llm/stream', async function* (options, next) {
+    if (options.sessionId !== handle.agent.session.id || options.purpose) return yield* next()
+    assert.equal(checked, false)
+    const prepare = () => adapter.prepareCall(path.provider, path.model, options.signal)
+    const held = (await prepare()).stream(options)
+    model.compat = { ...model.compat, supportsAdditionalTools: model.compat?.supportsAdditionalTools !== true }
+    await assert.rejects(Array.fromAsync(held), /route changed/i)
+    const fresh = await prepare()
+    invalidate = true
+    const failed = await Array.fromAsync(fresh.stream(options))
+    assert.equal(failed.at(-1)?.reason?.kind, 'error')
+    assert.match(failed.at(-1).reason.failure.message, /automatic truncation/i)
+    assert.equal(invalidate, false)
+    assert.ok(options.tools.some(tool => tool.name === 'clock_sleep'))
+    checked = true
+    yield* fresh.stream({ ...options, tools: options.tools.filter(tool => tool.name !== 'clock_sleep') })
+  })
+  try {
+    await run(ctx, handle.agent, 'probe stable boundaries')
+    assert.equal(checked, true)
+  } finally {
+    off()
+    pi.streamSimple = serialize
+    if (compat) Object.defineProperty(model, 'compat', compat)
+    else delete model.compat
+    await handle.dispose()
+  }
+}
+
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings }) {
+  if (boundaries && exerciseSettings && stable) await checkStableBoundaries(ctx)
   if (exerciseSettings && overrides) await checkOverrides(ctx, 'transition', '')
   if (exerciseSettings && overrides && stable) await checkOrdinaryRetry(ctx)
-  if (exerciseSettings && scopedTools) await checkSummaryTools(ctx, 'transition', route.model + '-fast', 'summary tools')
+  if (exerciseSettings && scopedTools) await checkSummaryTools(ctx, 'transition', route.model + '-fast', 'summary tools', boundaries)
   // Some rc.2 installs predate Astra in pi-ai's built-in model list.
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
     const inherited = { ...selection, provider: 'openai' }
     if (overrides) await checkOverrides(ctx, inherited.provider, 'native ')
-    if (scopedTools) await checkSummaryTools(ctx, inherited.provider, inherited.model, 'native summary tools')
+    if (scopedTools) await checkSummaryTools(ctx, inherited.provider, inherited.model, 'native summary tools', boundaries)
     if (stable) await checkReplay(ctx, { ...route, provider: 'openai' }, true)
     const handle = await ctx.agents.create({
       sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: inherited,
@@ -358,7 +414,7 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
       await run(ctx, handle.agent, 'inherited ordinary')
     } finally { await handle.dispose() }
   } else if (exerciseSettings) console.log('No inherited Astra catalog entry')
-  if (exerciseSettings && stable) await switchCheck(ctx)
+  if (exerciseSettings && stable) await switchCheck(ctx, boundaries)
   if (exerciseSettings && http2) await retryCheck(ctx)
   if (exerciseSettings) await settingsCheck(ctx)
   const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
