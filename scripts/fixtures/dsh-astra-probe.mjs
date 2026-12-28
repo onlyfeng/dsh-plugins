@@ -67,8 +67,70 @@ async function checkReplay(ctx, path, native = false) {
   } finally { await handle.dispose() }
 }
 
-async function switchCheck(ctx, boundaries) {
+// Each arm gets its own session, but identical messages and tool call IDs.
+async function comparePrefixes(ctx, path, { label, arms, seed }) {
+  const settings = ctx.get('settings')
+  const setStable = astraConfigurationUpdate => settings.update('task-clock', { astraConfigurationUpdate },
+    settings.describe().find(item => item.ns === 'task-clock').revision)
+  for (const arm of arms) {
+    const handle = await ctx.agents.create({
+      sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...path, reasoningEffort: 'high' },
+    })
+    try {
+      const { agent } = handle
+      if (arm === 'standard') await setStable(false)
+      if (seed) await run(ctx, agent, 'probe ' + label + ' seed')
+      await run(ctx, agent, 'probe ' + label + ' warm')
+      if (arm !== 'ordinary') agent.model.select({ ...path, reasoningEffort: 'persistent' })
+      const events = await run(ctx, agent, 'probe ' + label + ' compare')
+      const calls = events.filter(e => e.type === 'tool/call').map(e => e.data.name)
+      assert.deepEqual(calls, arm === 'ordinary' ? [] : ['clock_curr_time'])
+    } finally {
+      await handle.dispose()
+      if (arm === 'standard') await setStable(true)
+    }
+  }
+}
+
+// Dispatch an identical copy first, then change one historical message via
+// the same adapter path. The final step sees the original stored history.
+async function checkRewrite(ctx, path) {
+  const handle = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...path, reasoningEffort: 'high' },
+  })
+  const { agent } = handle
+  let step = 0
+  const off = ctx.on('llm/stream', async function* (options, next) {
+    if (options.sessionId !== agent.session.id || options.purpose || options.reasoningEffort !== 'persistent') return yield* next()
+    step++
+    if (step !== 2 && step !== 3) return yield* next()
+    const original = options.messages
+    const at = original.findIndex(item => item.role === 'user' && item.content[0]?.text === 'probe rewrite warm')
+    assert.ok(at >= 0)
+    const copy = structuredClone(original[at])
+    if (step === 3) copy.content[0].text = 'probe rewrite edit'
+    // DSH freezes the middleware arguments. Dispatch a copy via the same
+    // registered adapter, preserving the admitted session and step signal.
+    const adapter = ctx.llm.adapters.get(path.provider).adapter
+    const prepared = await adapter.prepareCall(path.provider, path.model, options.signal)
+    yield* prepared.stream({ ...options, messages: original.with(at, copy) })
+  })
+  try {
+    await run(ctx, agent, 'probe rewrite warm')
+    agent.model.select({ ...path, reasoningEffort: 'persistent' })
+    const events = await run(ctx, agent, 'probe rewrite')
+    assert.equal(step, 4)
+    assert.deepEqual(events.filter(e => e.type === 'tool/call').map(e => e.data.name), Array(3).fill('clock_curr_time'))
+    assert.doesNotMatch(JSON.stringify(agent.session.deriveMessages()), /probe rewrite edit/)
+  } finally { off(); await handle.dispose() }
+}
+
+async function switchCheck(ctx, boundaries, prefixTrials) {
   const path = { ...route, provider: 'transition' }
+  if (boundaries) {
+    for (const trial of prefixTrials) if (!trial.native) await comparePrefixes(ctx, path, trial)
+    await checkRewrite(ctx, path)
+  }
   await checkReplay(ctx, path)
   const implicit = await ctx.agents.create({
     sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: path,
@@ -361,7 +423,7 @@ async function checkStableBoundaries(ctx) {
   }
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings }) {
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings, prefixTrials }) {
   if (boundaries && exerciseSettings && stable) await checkStableBoundaries(ctx)
   if (exerciseSettings && overrides) await checkOverrides(ctx, 'transition', '')
   if (exerciseSettings && overrides && stable) await checkOrdinaryRetry(ctx)
@@ -372,6 +434,9 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
     const inherited = { ...selection, provider: 'openai' }
     if (overrides) await checkOverrides(ctx, inherited.provider, 'native ')
     if (scopedTools) await checkSummaryTools(ctx, inherited.provider, inherited.model, 'native summary tools', boundaries)
+    if (stable && boundaries) {
+      for (const trial of prefixTrials) if (trial.native) await comparePrefixes(ctx, inherited, trial)
+    }
     if (stable) await checkReplay(ctx, { ...route, provider: 'openai' }, true)
     const handle = await ctx.agents.create({
       sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: inherited,
@@ -414,7 +479,7 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
       await run(ctx, handle.agent, 'inherited ordinary')
     } finally { await handle.dispose() }
   } else if (exerciseSettings) console.log('No inherited Astra catalog entry')
-  if (exerciseSettings && stable) await switchCheck(ctx, boundaries)
+  if (exerciseSettings && stable) await switchCheck(ctx, boundaries, prefixTrials)
   if (exerciseSettings && http2) await retryCheck(ctx)
   if (exerciseSettings) await settingsCheck(ctx)
   const info = await ctx.llm.resolveModelInfo(route.provider, route.model)

@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import semver from 'semver'
+import { checkCacheFields, prefixReply, prefixTrials, verifyPrefixTrial, verifyRewrite } from './astra-prefix-comparison.mjs'
 import { profileSandbox } from './profile-sandbox.mjs'
 
 const install = process.argv[2] ?? process.env.DSH_INSTALL_DIR
@@ -52,7 +53,7 @@ function replyItem(i, scenario, attempt, id) {
   })
   if (scenario) {
     if ((switches.has(scenario) || scenario === 'probe restrict') && attempt === 1 ||
-        scenario === 'probe hot' && attempt <= 2) return invoke('clock_curr_time')
+        scenario === 'probe hot' && attempt <= 2 || scenario === 'probe rewrite' && attempt <= 3) return invoke('clock_curr_time')
   } else if (i === 0 || (stable && i === 101)) return invoke('clock_curr_time')
   else if (stable && i === 102) return invoke('clock_sleep', { duration_ms: 1 })
   else if ([1, 13, 15, 18, 20, 21].includes(i) || (limits && i === 24)) {
@@ -140,8 +141,8 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify({ error: { message: 'Rate limit reached', code: 'rate_limit_exceeded' } }))
     return
   }
-  const item = replyItem(i, scenario, attempt, ++replyNumber)
-  const id = 'resp_' + replyNumber
+  const id = 'resp_' + ++replyNumber
+  const item = prefixReply(scenario, request.body) ?? replyItem(i, scenario, attempt, replyNumber)
   const frames = [
     { type: 'response.created', response: { id } },
     { type: 'response.output_item.added', output_index: 0, item },
@@ -175,7 +176,7 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy', astraConfigurationUpdate: stable } }
       : { id: 'task-clock', disabled: false, config: { astraConfigurationUpdate: stable } },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, prefixTrials, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -392,14 +393,18 @@ try {
       assert.equal(next.reasoning.effort, 'high')
       assert.equal(next.input.filter(item => item.type === 'configuration_update').length, 1)
     }
+    const trials = prefixTrials.filter(trial => !trial.native || !skipInherited)
     if (boundaries) {
+      for (const trial of trials) verifyPrefixTrial(cases, trial)
+      verifyRewrite(cases)
       cases('indexed refusal', 1)
       const [retried] = cases('stable boundaries', 1)
       assert.deepEqual(retried.input.filter(item => item.type === 'configuration_update').map(item => item.reasoning.effort), ['disabled'])
       const tools = [...retried.tools ?? [], ...retried.input.flatMap(item => item.tools ?? [])]
       assert.deepEqual(tools.filter(tool => tool.name.startsWith('clock_')).map(tool => tool.name), ['clock_curr_time'])
     }
-    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries + overrideCases + middlewareCases + (boundaries ? 2 : 0))
+    const trialCases = trials.reduce((count, trial) => count + (trial.seed ? 3 : 2), 0)
+    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries + overrideCases + middlewareCases + (boundaries ? 4 + trialCases : 0))
     if (!skipInherited) {
       const [compact] = cases('compaction', 1, 'other')
       const declared = [...compact.tools ?? [], ...compact.input.flatMap(item => item.tools ?? [])]
@@ -418,7 +423,9 @@ try {
       assert.equal(effort(ordinary), 'high')
       assert.deepEqual(first.input.slice(0, ordinary.input.length), ordinary.input)
       assert.deepEqual(next.input.slice(0, first.input.length), first.input)
+      const cache = checkCacheFields(ordinary, first, next, retry, after)
       assert.deepEqual(retry, next)
+      console.log(`${prefix || 'explicit '}switch: identical tool-step retry; ${cache}`)
       for (const body of [first, next]) {
         assert.deepEqual(body.reasoning, ordinary.reasoning)
         assert.deepEqual(body.tools, ordinary.tools)

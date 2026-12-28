@@ -47,6 +47,14 @@ node scripts/verify-dsh-profile.mjs "$(npm root -g)/@deepseek-ai/dsh"
 
 在任务时钟支持的 DSH 上还可运行 `node scripts/verify-astra-profile.mjs "$(npm root -g)/@deepseek-ai/dsh"`。该脚本通过本地 Responses 服务检查档位、工具权限、插话、停止和跨进程恢复。
 
+**验证切档前缀**：设置环境变量 `DSH_TEST_ASTRA_CONFIGURATION_UPDATE=1` 后重跑上面的时钟脚本。默认测工作区源码；可将已安装的 `@onlyfeng/dsh-task-clock` 包目录作为第二个参数。对 task-clock 0.6.3 及以上版本，脚本测试显式 Responses 路由；如果宿主自带 Astra 条目，还会单独测试继承路由。两者都只向本机回环服务发包。
+
+- 在同一宿主、同一路由下，用独立会话对照普通续聊、Standard 和 Stable。短历史和额外含 64 KiB 合成助手回复的长历史均先用 `high` 预热。以普通续聊为基准，检查 Stable 完整保留本轮用户消息之前的历史、顶层工具和推理设置，再依次插入 `configuration_update`、`additional_tools` 和本轮用户消息。Standard 在顶层切到 `disabled`，将指令加入开头的 developer 消息；继承路由可能在开头用 `additional_tools` 声明工具，这不等于 Stable 在本轮边界新增工具。Stable 把指令放在本轮用户消息之后。
+- `warm -> first` 和 `first -> tool step` 分别比较预热到首包、首包到工具续步。分子是从头连续相同的完整 `input` 项数及其 JSON 的 UTF-8 字节数，分母是前一包全部 `input` 项的对应数量。`0` 只表示首项不同，并不表示历史丢失或缓存未命中。`pre-user` 另含预热后收到的助手回复。
+- `key/retention/options` 只比较同一会话内 `prompt_cache_key`、`prompt_cache_retention`、`prompt_cache_options` 的存在性和值，不打印键值。`omitted` 表示未发送，不能推断缓存时长。另测同一步重试、历史改写及撤权后的回退。
+
+本机模拟网关只验证发包，不测缓存收益。评估真实线路时，先确认网关实际采用切档；按相同模型、缓存键策略、历史长度和预热条件配对测试，隔离两组缓存并交替执行顺序。按实际协议区分回退，分开统计切档首包和后续步骤的输入 token、`cached_tokens` 和实付费用。缺失值记为未知，不当作零。
+
 ## 发布约定
 
 - 公开包使用 `@onlyfeng/dsh-<功能名>`。市场标题提供中英文，作者为 `onlyfeng`。
