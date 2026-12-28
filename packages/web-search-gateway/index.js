@@ -92,16 +92,15 @@ function trimBase(baseURL) {
   return baseURL.replace(/\/+$/u, '')
 }
 
-/**
- * Resolve the configured gateway base: a literal `baseURL`, or the current
- * value of the environment variable named by `baseURLEnv`, read fresh on
- * every call so a launcher-set variable changed between launches takes
- * effect without editing configuration.
- * @param config - validated deployment settings.
- * @returns the trimmed, resolved gateway base.
- */
-function resolveBase(config) {
-  const value = config.baseURLEnv.length > 0 ? process.env[config.baseURLEnv] : config.baseURL
+function launchValue(ctx, name, endpoint = false) {
+  const snapshot = ctx.get('launchEnvironment')
+  if (snapshot === undefined) return process.env[name]
+  // A project .env must not redirect a user credential to a different host.
+  return endpoint ? snapshot.getFrom(name, ['process', 'user-env'])?.value : snapshot.get(name)?.value
+}
+
+function resolveBase(ctx, config) {
+  const value = config.baseURLEnv.length > 0 ? launchValue(ctx, config.baseURLEnv, true) : config.baseURL
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new Error('web search: the configured gateway base is unset or empty')
   }
@@ -138,42 +137,27 @@ function thinkingOf(config) {
   return { thinking: { type: mode } }
 }
 
-/**
- * Resolve the gateway key through the credential seam, then the process
- * environment. The reference stays a plain string; the seam brands it itself.
- * @param ctx - plugin context, which may carry a `credentials` service.
- * @param reference - name of the credential or environment variable.
- * @returns the usable key.
- */
+// A mounted DSH credentials service is authoritative, including missing values.
 async function resolveApiKey(ctx, reference) {
   const credentials = ctx.get('credentials')
-  if (credentials !== undefined) {
-    let hit
-    try { hit = await credentials.resolve(reference) } catch {
-      throw new Error('web search: the configured gateway credential could not be resolved')
-    }
-    if (hit !== undefined && hit.value.length > 0) return hit.value
+  let value
+  try {
+    value = credentials === undefined ? launchValue(ctx, reference) : (await credentials.resolve(reference))?.value
+  } catch {
+    throw new Error('web search: the configured gateway credential could not be resolved')
   }
-  const ambient = process.env[reference]
-  if (typeof ambient === 'string' && ambient.length > 0) return ambient
-  throw new Error(
-    `web search: no gateway key for ${reference}; store it through the credentials service or export it in the launching environment`,
-  )
+  if (value?.length) return value
+  throw new Error(`web search: no gateway key for ${reference}; check the configured credential source`)
 }
 
-/** Whether a key exists, without reading its value or contacting the endpoint. */
 async function hasApiKey(ctx, reference) {
   try {
     const credentials = ctx.get('credentials')
-    if (credentials !== undefined) {
-      const described = await credentials.describe(reference)
-      if (described !== undefined && described.configured === true) return true
-    }
+    if (credentials === undefined) return (launchValue(ctx, reference)?.length ?? 0) > 0
+    return (await credentials.describe(reference))?.configured === true
   } catch {
     return false
   }
-  const ambient = process.env[reference]
-  return typeof ambient === 'string' && ambient.length > 0
 }
 
 /** Join the caller's signal with this provider's own deadline. */
@@ -346,7 +330,7 @@ export function apply(ctx, config) {
   }
   // Validate the address before registering either provider; readiness and
   // requests resolve it again from the same configuration.
-  resolveBase(config)
+  resolveBase(ctx, config)
   const describe = (what) => ({
     en: `Searches through ${what}, which runs the gateway's own server-side search tool; one search costs a model turn.`,
   })
@@ -355,7 +339,7 @@ export function apply(ctx, config) {
   const common = {
     available: () => {
       try {
-        resolveBase(config)
+        resolveBase(ctx, config)
       } catch {
         return false
       }
@@ -370,7 +354,7 @@ export function apply(ctx, config) {
     title: 'Gateway web search (Responses)',
     description: describe('an OpenAI Responses route'),
     async search(request, signal) {
-      const base = resolveBase(config)
+      const base = resolveBase(ctx, config)
       const key = await resolveApiKey(ctx, config.apiKeyEnv)
       const data = await gatewayJson(`${base}/responses`, {
         method: 'POST',
@@ -401,7 +385,7 @@ export function apply(ctx, config) {
     title: 'Gateway web search (Messages)',
     description: describe('an Anthropic Messages route'),
     async search(request, signal) {
-      const base = resolveBase(config)
+      const base = resolveBase(ctx, config)
       const key = await resolveApiKey(ctx, config.apiKeyEnv)
       const body = {
         model: config.messagesModel,

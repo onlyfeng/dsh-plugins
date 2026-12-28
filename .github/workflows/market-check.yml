@@ -49,6 +49,39 @@ jobs:
           MARKET_BASE: ${{ github.event.pull_request.base.sha || github.event.before || '0000000000000000000000000000000000000000' }}
         run: pnpm run market:check --base "$MARKET_BASE"
 
+      - name: Smoke-test the separate DSH 0.3 and 0.4 lanes
+        run: |
+          set -euo pipefail
+          # The preview and public ledgers pin different commits with the same legacy packages.
+          legacy_source=$(node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs'
+          const { releases } = JSON.parse(readFileSync('scripts/market-releases.json', 'utf8'))
+          const release = releases.find(pin => pin.name === '@onlyfeng/dsh-task-clock' && pin.version === '0.6.3')
+          if (!/^[0-9a-f]{40}$/.test(release?.commit ?? '')) throw new Error('Missing legacy task-clock release pin')
+          console.log(release.commit)
+          NODE
+          )
+          git merge-base --is-ancestor "$legacy_source" HEAD
+          smoke=$(mktemp -d "$RUNNER_TEMP/dsh-compat.XXXXXX")
+          legacy="$smoke/legacy"
+          modules="$smoke/modules"
+          mkdir -p "$legacy" "$modules/@onlyfeng"
+          git archive "$legacy_source" | tar -x -C "$legacy"
+          pnpm --dir "$legacy" install --frozen-lockfile --ignore-scripts
+          for pkg in "$legacy"/packages/*; do
+            ln -s "$pkg" "$modules/@onlyfeng/dsh-${pkg##*/}"
+          done
+          for host in 0.3.0-rc.3 0.4.0-rc.1; do
+            npm install --prefix "$smoke/$host" --no-audit --no-fund --ignore-scripts "@deepseek-ai/dsh@$host"
+          done
+          old="$smoke/0.3.0-rc.3/node_modules/@deepseek-ai/dsh"
+          candidate="$smoke/0.4.0-rc.1/node_modules/@deepseek-ai/dsh"
+          node scripts/verify-dsh-profile.mjs "$old" "$modules" | tee "$smoke/legacy.log"
+          grep -F 'verified 8 plugins: custom GitLab provider' "$smoke/legacy.log"
+          grep -F 'verified 8 plugins: built-in GitLab provider' "$smoke/legacy.log"
+          node scripts/verify-dsh-profile.mjs "$old" "$modules" --three
+          node scripts/verify-dsh-profile.mjs "$candidate"
+
       - name: Syntax-check every plugin entry point
         run: |
           set -euo pipefail
