@@ -80,6 +80,47 @@ test('environment base plus explicit version suffix preserves the gateway prefix
   assert.equal(providers.size, 0)
 })
 
+test('an empty credential service cannot fall through to a process key', async t => {
+  const variable = 'DSH_PLUGIN_TEST_MASKED_KEY'
+  t.after(() => { delete process.env[variable] })
+  process.env[variable] = 'ambient-fixture'
+  const providers = []
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(payloads.messages))
+  apply({
+    get: key => key === 'credentials' ? { resolve: async () => undefined, describe: async () => ({ configured: false }) } : undefined,
+    web: { registerSearchProvider: provider => providers.push(provider) }, effect: fn => fn(),
+  }, Config({ baseURL: base, apiKeyEnv: variable }))
+  assert.equal(providers.length, 2)
+  for (const provider of providers) {
+    assert.equal(await provider.ready(), false)
+    await assert.rejects(provider.search({ query: 'sample' }), /no gateway key/)
+  }
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('without credentials, resolve the endpoint and key from the launch snapshot', async t => {
+  const launch = {
+    get: name => ({ value: name === 'FIXTURE_KEY' ? 'snapshot' : 'https://project.example.test' }),
+    getFrom(name, sources) {
+      assert.equal(name, 'FIXTURE_URL')
+      assert.deepEqual(sources, ['process', 'user-env'])
+      return { value: base }
+    },
+  }
+  const providers = []
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(payloads.messages))
+  apply({
+    get: key => key === 'launchEnvironment' ? launch : undefined,
+    web: { registerSearchProvider: provider => providers.push(provider) }, effect: fn => fn(),
+  }, Config({ baseURLEnv: 'FIXTURE_URL', apiKeyEnv: 'FIXTURE_KEY' }))
+  const provider = providers.find(item => item.id === 'gateway-messages')
+  assert.equal(await provider.ready(), true)
+  await provider.search({ query: 'sample' })
+  const [url, options] = fetch.mock.calls[0].arguments
+  assert.equal(url, base + '/messages')
+  assert.equal(options.headers['x-api-key'], 'snapshot')
+})
+
 test('rejects missing, conflicting and malformed base configuration', t => {
   assert.throws(() => mount(), /set baseURL or baseURLEnv/)
   assert.throws(() => mount({ baseURL: base, baseURLEnv: 'EXAMPLE' }), /not both/)

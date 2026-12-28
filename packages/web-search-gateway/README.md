@@ -35,9 +35,9 @@ dsh 自带的两个 search provider 都有各自前提，网关没满足时就�
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `baseURL` | 无 | 网关 base 的字面值，含版本路径；操作名由插件追加（如 `{baseURL}/responses`）。与 `baseURLEnv` 二选一，必须且只能配一个 |
-| `baseURLEnv` | 无 | 存放网关 base 的环境变量**名**，与 `baseURL` 二选一。读取的是 DSH 进程环境；修改系统环境变量后通常需要重新启动 DSH |
+| `baseURLEnv` | 无 | 存放网关 base 的环境变量**名**，与 `baseURL` 二选一。DSH 0.4 启动快照中只接受进程或用户级地址，项目 `.env` 不能重定向网关 |
 | `baseURLPath` | 空字符串 | 在字面值或环境变量的地址后追加路径，例如变量为 `https://gateway.example.com/api` 时设为 `/v1`。已经含 `/v1` 的地址应留空，避免重复 |
-| `apiKeyEnv` | `DEEPSEEK_API_KEY` | 凭据引用，经 `ctx.credentials` 解析，回退到进程环境变量 |
+| `apiKeyEnv` | `DEEPSEEK_API_KEY` | 已挂载 `ctx.credentials` 时只使用该服务；仅未挂载时从启动环境读取 |
 | `responsesModel` | `gpt-4.1` | Responses 路由上执行搜索的模型 |
 | `messagesModel` | `claude-3-5-sonnet-latest` | Messages 路由上执行搜索的模型 |
 | `idPrefix` | `gateway` | provider id 前缀，profile 用它 pin 具体 provider（如 `gateway-responses`） |
