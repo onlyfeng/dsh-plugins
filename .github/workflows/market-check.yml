@@ -72,7 +72,12 @@ jobs:
             ln -s "$pkg" "$modules/@onlyfeng/dsh-${pkg##*/}"
           done
           for host in 0.3.0-rc.3 0.4.0-rc.1; do
-            npm install --prefix "$smoke/$host" --no-audit --no-fund --ignore-scripts "@deepseek-ai/dsh@$host"
+            host_dir="$smoke/$host"
+            mkdir -p "$host_dir"
+            # The registry lists @smithy/core 3.44.0 but its tarball returns 404.
+            # Keep the workaround in the disposable host installs, not plugin dependencies.
+            printf '{"private":true,"dependencies":{"@deepseek-ai/dsh":"%s"},"overrides":{"@smithy/core":"3.43.3"}}\n' "$host" > "$host_dir/package.json"
+            npm install --prefix "$host_dir" --no-audit --no-fund --ignore-scripts
           done
           old="$smoke/0.3.0-rc.3/node_modules/@deepseek-ai/dsh"
           candidate="$smoke/0.4.0-rc.1/node_modules/@deepseek-ai/dsh"
