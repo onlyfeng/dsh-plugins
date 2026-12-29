@@ -1,7 +1,6 @@
 {
   "name": "@onlyfeng/dsh-image-generate",
   "version": "0.1.2-dsh04.1",
-  "private": true,
   "description": "Generate PNG files using a configured image API and save them in the session workspace.",
   "type": "module",
   "license": "MIT",

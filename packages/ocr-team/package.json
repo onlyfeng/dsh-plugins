@@ -1,7 +1,6 @@
 {
   "name": "@onlyfeng/dsh-ocr-team",
   "version": "0.1.5-dsh04.1",
-  "private": true,
   "description": "Import published Open Code Review findings into a DeepSeek Harness Team board for a configured GitLab checkout",
   "type": "module",
   "license": "MIT",

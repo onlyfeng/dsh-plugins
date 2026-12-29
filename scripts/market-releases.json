@@ -7,7 +7,7 @@
       },
       "dist-tags": {
         "latest": "0.1.5",
-        "next": "0.2.0-rc.5"
+        "next": "0.2.0-rc.6"
       }
     },
     "@onlyfeng/dsh-forge-gitlab-project": {
@@ -16,7 +16,8 @@
         "zh": "GitLab 项目合并请求选择器"
       },
       "dist-tags": {
-        "latest": "0.1.4"
+        "latest": "0.1.4",
+        "next": "0.1.5-dsh04.1"
       }
     },
     "@onlyfeng/dsh-ocr-team": {
@@ -25,7 +26,8 @@
         "zh": "Open Code Review 团队审查任务"
       },
       "dist-tags": {
-        "latest": "0.1.4"
+        "latest": "0.1.4",
+        "next": "0.1.5-dsh04.1"
       }
     },
     "@onlyfeng/dsh-team-coop": {
@@ -34,7 +36,8 @@
         "zh": "Agent 团队协作与任务交接"
       },
       "dist-tags": {
-        "latest": "0.1.4"
+        "latest": "0.1.4",
+        "next": "0.1.5-dsh04.1"
       }
     },
     "@onlyfeng/dsh-web-search-gateway": {
@@ -73,7 +76,8 @@
         "zh": "图像生成"
       },
       "dist-tags": {
-        "latest": "0.1.1"
+        "latest": "0.1.1",
+        "next": "0.1.2-dsh04.1"
       }
     }
   },
@@ -365,6 +369,36 @@
       "version": "0.6.4-dsh04.1",
       "path": "packages/task-clock",
       "commit": "6f4f6528c2ffcdd6731e4676d7ece948cf7d3e96"
+    },
+    {
+      "name": "@onlyfeng/dsh-forge-gitlab",
+      "version": "0.2.0-rc.6",
+      "path": "packages/forge-gitlab",
+      "commit": "bd9322a33f0845986b1d71f9e5555f5624cc2b30"
+    },
+    {
+      "name": "@onlyfeng/dsh-forge-gitlab-project",
+      "version": "0.1.5-dsh04.1",
+      "path": "packages/forge-gitlab-project",
+      "commit": "bd9322a33f0845986b1d71f9e5555f5624cc2b30"
+    },
+    {
+      "name": "@onlyfeng/dsh-ocr-team",
+      "version": "0.1.5-dsh04.1",
+      "path": "packages/ocr-team",
+      "commit": "bd9322a33f0845986b1d71f9e5555f5624cc2b30"
+    },
+    {
+      "name": "@onlyfeng/dsh-team-coop",
+      "version": "0.1.5-dsh04.1",
+      "path": "packages/team-coop",
+      "commit": "bd9322a33f0845986b1d71f9e5555f5624cc2b30"
+    },
+    {
+      "name": "@onlyfeng/dsh-image-generate",
+      "version": "0.1.2-dsh04.1",
+      "path": "packages/image-generate",
+      "commit": "bd9322a33f0845986b1d71f9e5555f5624cc2b30"
     }
   ]
 }

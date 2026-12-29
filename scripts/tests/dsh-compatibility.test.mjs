@@ -58,17 +58,6 @@ test('the full 0.4 profile requires all eight packages without changing the focu
   assert.deepEqual(plugins.map(p => p.key), plan.required)
 })
 
-for (const [key, { candidate }] of Object.entries(remainingVersions)) {
-  test(`${key} stays off the market until the 0.4.0-rc.1 candidate is reviewed`, () => {
-    const plugin = manifest(key)
-    assert.equal(plugin.version, candidate)
-    assert.equal(plugin.private, true)
-    assert.equal(plugin.engines.dsh, '0.4.0-rc.1')
-    assert.ok(!releases.some(pin => pin.name === plugin.name && pin.version === candidate))
-    assert.ok(!listing(key).versions.some(entry => entry.version === candidate))
-  })
-}
-
 test('the focused profile requires all three plugins, never the legacy Forge bundle', () => {
   const expected = { three: true, required: ['web-search-gateway', 'session-header', 'task-clock'], optional: [] }
   assert.deepEqual(profilePluginsFor('0.4.0-rc.1'), expected)
@@ -83,8 +72,8 @@ test('the focused profile requires all three plugins, never the legacy Forge bun
   }
 })
 
-for (const [key, { legacy, candidate }] of Object.entries(threeVersions)) {
-  test(`${key} retains its legacy latest and publishes a next candidate only for DSH 0.4.0-rc.1`, () => {
+for (const [key, { legacy, candidate }] of Object.entries({ ...threeVersions, ...remainingVersions })) {
+  test(`${key} retains its stable latest and publishes a next candidate only for DSH 0.4.0-rc.1`, () => {
     const plugin = manifest(key)
     assert.equal(plugin.name, `@onlyfeng/dsh-${key}`)
     assert.equal(plugin.version, candidate)
@@ -92,7 +81,10 @@ for (const [key, { legacy, candidate }] of Object.entries(threeVersions)) {
     assert.equal(plugin.engines.dsh, '0.4.0-rc.1')
     const pin = releases.find(pin => pin.name === plugin.name && pin.version === candidate)
     const entry = listing(key)
-    assert.deepEqual(entry['dist-tags'], { latest: legacy, next: candidate })
+    // The GitLab reader also had an older release candidate on the 0.3 line.
+    const stable = key === 'forge-gitlab' ? '0.1.5' : legacy
+    assert.deepEqual(entry['dist-tags'], { latest: stable, next: candidate })
+    assert.ok(entry.versions.some(version => version.version === stable))
     const published = entry.versions.find(version => version.version === candidate)
     assert.equal(published?.source.type, 'git')
     assert.equal(published.source.commit, pin?.commit)
@@ -100,7 +92,9 @@ for (const [key, { legacy, candidate }] of Object.entries(threeVersions)) {
     assert.equal(published.engines.dsh, plugin.engines.dsh)
     const compatible = (version, host) => semver.satisfies(host, version.engines.dsh, { includePrerelease: true })
     for (const host of ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.5']) {
-      assert.equal(entry.versions.find(version => compatible(version, host))?.version, legacy, host)
+      const matches = entry.versions.filter(version => compatible(version, host))
+      assert.equal(matches[0]?.version, legacy, host)
+      assert.equal(matches.find(version => semver.prerelease(version.version) === null)?.version, stable, host)
     }
     assert.deepEqual(entry.versions.filter(version => compatible(version, '0.4.0-rc.1')).map(version => version.version), [candidate])
     for (const host of ['0.2.2-rc.5', '0.3.0', '0.3.1', '0.4.0-0', '0.4.0-rc.2', '0.4.0', '1.0.0']) {

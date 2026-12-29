@@ -61,8 +61,7 @@ export function smokePackagesFor(version, { threeOnly, all, installedModules, wo
       const expected = candidate ? versions.candidate : versions.legacy
       assert.equal(manifest.version, expected, `Expected ${name}@${expected}, found ${manifest.version}`)
       if (candidate) {
-        if (remainingVersions[key]) assert.equal(manifest.private, true, `${name} must remain private`)
-        else assert.notEqual(manifest.private, true, `${name} must be a publishable candidate`)
+        assert.notEqual(manifest.private, true, `${name} must be a publishable candidate`)
         if (key === 'image-generate') assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], candidateHost)
         assert.equal(manifest.engines?.dsh, candidateHost, `${name} must pin DSH ${candidateHost}`)
       }
