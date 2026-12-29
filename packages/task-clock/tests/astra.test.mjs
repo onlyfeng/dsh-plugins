@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { apply, Config, settings } from '../index.js'
 import { decorate, isAstra, selected } from '../astra-adapter.js'
 import { createClock, createTools, deadlineAt, maxSleepMs } from '../clock.js'
-import { configurationUpdateMarker } from '../projection.js'
+import { configurationUpdateMarker, maxCarriedSessions } from '../projection.js'
 
 const config = { provider: 'example', model: 'gpt-6.3-astra', astraClock: 'local', legacyProvider: 'legacy' }
 const normal = { provider: config.provider, model: config.model, reasoningEffort: 'medium' }
@@ -116,9 +116,10 @@ function host(input = config) {
       status: 'idle', inbox: { nextStep: [], nextTurn: [] },
     }
   }
-  async function step(subject, selection = active, at = 0, controller = new AbortController(), step = 1, inputMessages) {
-    const user = { id: 'start', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'user' }] }
-    const input = { agent: subject, modelSelection: selection, signal: controller.signal, turn: 1, step }
+  async function step(subject, selection = active, at = 0, controller = new AbortController(), step = 1, inputMessages, turn = 1) {
+    const user = { id: turn === 1 ? 'start' : 'start-' + turn, role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: turn === 1 ? 'user' : 'user ' + turn }] }
+    const input = { agent: subject, modelSelection: selection, signal: controller.signal, turn, step }
     const declarations = subject.declarations ?? hooks.tools.getAll(subject)
     hooks.assemble?.({ signal: controller.signal, scope: subject, toolStep: { agent: subject, declarations } })
     const decision = { kind: 'enter', messages: inputMessages ?? (step === 1 ? [user] : []) }
@@ -129,7 +130,7 @@ function host(input = config) {
     }
     assert.equal(!!admitted.startsRequestSeries, step === 1 && selected(settings(raw), selection) &&
       !subject.session.header.origin && !subject.session.header.delegationDepth)
-    hooks['session/event'](subject.session, { type: 'step/start', time: at, data: { turn: 1, step } })
+    hooks['session/event'](subject.session, { type: 'step/start', time: at, data: { turn, step } })
     return {
       ...selection, sessionId: subject.session.id, signal: controller.signal,
       tools: declarations.map(({ name, description, parameters }) => ({ name, description, parameters })),
@@ -1224,6 +1225,116 @@ test('stable configuration mode anchors eligible turns and freezes prepared call
   hooks.dispose()
 })
 
+for (const stable of [false, true]) {
+  test(`${stable ? 'Stable' : 'Standard'} replays a completed turn in place and starts a fresh fixed limit`, async () => {
+    const at = Date.now() + 60_000
+    const initial = { ...config, astraConfigurationUpdate: stable, astraMaxDurationMs: 1000 }
+    const { hooks, adapter, agent, raw, step } = host(initial)
+    const subject = agent('consecutive'), signal = new AbortController()
+    const first = await step(subject, active, at, signal)
+    const previous = await call(adapter, { ...first, finalPayload: true })
+    const clockCall = { role: 'assistant', content: [{ type: 'tool-call', name: 'clock_curr_time' }] }
+    const clockResult = { role: 'tool', content: [{ type: 'text', text: 'result' }] }
+    const stepTwo = await step(subject, active, at + 1, signal, 2)
+    const history = [...first.messages, clockCall, clockResult]
+    const last = await call(adapter, { ...stepTwo, messages: history, finalPayload: true })
+    assert.deepEqual(last.body.input.slice(0, previous.body.input.length), previous.body.input)
+    hooks['session/event'](subject.session, { type: 'assistant/message', data: { turn: 1, step: 2 } })
+    hooks['session/event'](subject.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    hooks['agent/status']({ agent: subject, status: 'idle' })
+
+    Object.assign(raw, Config({ ...initial, astraMaxDurationMs: 3000 }))
+    const next = await step(subject, active, at + 2, new AbortController(), 1, undefined, 2)
+    const request = { ...next, messages: [...history, { role: 'assistant', content: [] }, ...next.messages], finalPayload: true }
+    const { body } = await call(adapter, request)
+    assert.deepEqual(body.input.slice(0, last.body.input.length), last.body.input)
+    assert.equal(body.input.filter(item => item.type === 'configuration_update').length, Number(stable))
+    assert.deepEqual(body.reasoning, last.body.reasoning)
+    assert.deepEqual(body.tools, last.body.tools)
+    assert.match(body.input.at(-1).content, /This replaces the previous task deadline[\s\S]*Any fixed limit from the previous task no longer applies/)
+    assert.ok(body.input.at(-1).content.includes(new Date(at + 3002).toISOString()))
+    assert.doesNotMatch(body.input.at(-1).content, /<persistent_mode>/)
+    assert.deepEqual((await call(adapter, request)).body, body)
+    assert.doesNotMatch(JSON.stringify(request.messages), /current_time_reminder|configuration_update/)
+    hooks.dispose()
+  })
+}
+
+test('only a confirmed, consecutive main turn can carry a Stable prefix', async () => {
+  for (const boundary of ['ordinary', 'interrupted', 'attempt', 'unconfirmed', 'disposed', 'different session', 'tools restricted']) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const subject = agent(boundary)
+    const first = await step(subject)
+    const sent = await call(adapter, { ...first, finalPayload: true })
+    assert.equal(sent.body.input[0].type, 'configuration_update')
+    const event = (type, data) => hooks['session/event'](subject.session, { type, data: { turn: 1, step: 1, ...data } })
+    if (boundary === 'attempt') event('assistant/attempt')
+    if (boundary !== 'unconfirmed') event('assistant/message')
+    event('turn/end', { reason: { kind: boundary === 'interrupted' ? 'interrupted' : 'completed' } })
+    if (boundary === 'disposed') hooks['agent/disposed']({ agent: subject })
+    let turn = 2
+    if (boundary === 'ordinary') {
+      // No main adapter stream is needed to invalidate the previous state.
+      await step(subject, normal, 1000, new AbortController(), 1, undefined, turn++)
+    }
+    if (boundary === 'tools restricted') subject.declarations = hooks.tools.getAll(subject).slice(0, 1)
+    const next = await step(boundary === 'different session' ? agent(boundary) : subject,
+      active, 2000, new AbortController(), 1, undefined, turn)
+    const messages = [...first.messages, { role: 'assistant', content: [{ type: 'tool-call', name: 'clock_curr_time' }] }, ...next.messages]
+    const { body } = await call(adapter, { ...next, messages, finalPayload: true })
+    assert.equal(body.reasoning.effort, 'disabled', boundary)
+    assert.ok(body.input.every(item => item.type !== 'configuration_update'), boundary)
+    if (boundary === 'tools restricted') assert.deepEqual(body.tools.map(tool => tool.name), ['clock_curr_time'])
+    assert.doesNotMatch(body.input.at(-1).content, /previous task deadline/, boundary)
+    hooks.dispose()
+  }
+})
+
+test('the response from a rejected attempt cannot seed a turn after a middleware-only retry', async () => {
+  for (const astraConfigurationUpdate of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate })
+    const subject = agent('late-attempt')
+    const first = await step(subject)
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers()
+    const late = Array.fromAsync(adapter.stream({ ...first, finalPayload: true,
+      async onPayload(body) { entered.resolve(); await gate.promise; return body } }))
+    await entered.promise
+    hooks['session/event'](subject.session, { type: 'assistant/attempt', data: { turn: 1, step: 1 } })
+    gate.resolve()
+    await late
+    hooks['session/event'](subject.session, { type: 'assistant/message', data: { turn: 1, step: 1 } })
+    hooks['session/event'](subject.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+    const next = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
+    const messages = [...first.messages, { role: 'assistant', content: [] }, ...next.messages]
+    const { body } = await call(adapter, { ...next, messages, finalPayload: true })
+    assert.equal(body.input[0].role, 'user')
+    assert.doesNotMatch(JSON.stringify(body.input), /previous task deadline|1970-01-01T00:00:00.000Z/)
+    assert.match(body.input.at(-1).content, /^<persistent_mode>/)
+    hooks.dispose()
+  }
+})
+
+test('unused carried prefixes are evicted at the session bound', async () => {
+  const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+  let oldest, newest
+  for (let i = 0; i <= maxCarriedSessions; i++) {
+    const subject = agent('prefix-' + i)
+    const request = await step(subject)
+    await call(adapter, request)
+    hooks['session/event'](subject.session, { type: 'assistant/message', data: { turn: 1, step: 1 } })
+    hooks['session/event'](subject.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    oldest ??= { subject, request }
+    newest = { subject, request }
+  }
+  for (const [{ subject, request }, replays] of [[oldest, false], [newest, true]]) {
+    const next = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
+    const { request: projected } = await call(adapter, { ...next, messages: [...request.messages, ...next.messages] })
+    assert.equal(projected.messages[0].content[0].text === configurationUpdateMarker, replays)
+  }
+  hooks.dispose()
+})
+
 test('a removed sticky baseline and a changed tool shape latch legacy for the turn', async () => {
   const stable = { ...config, astraConfigurationUpdate: true }
   const { hooks, adapter, agent, step, routes, reload } = host(stable)
@@ -1465,11 +1576,17 @@ test('payload callbacks keep their own frozen projection across overlapping sess
 test('time coalesces within a second, renews at 12h and resets on a change of mode', async () => {
   const { hooks, adapter, step, agent } = host()
   const subject = agent('a'), ctrl = new AbortController()
-  const tick = async (at, i, choice = active) => call(adapter, await step(subject, choice, at, ctrl, i))
-  const first = tail(await tick(0, 1))
-  assert.equal(tail(await tick(999, 2)), first)
-  assert.notEqual(tail(await tick(1000, 3)), first)
-  assert.ok(tail(await tick(half - 1, 4)).includes(new Date(day).toISOString()))
+  const messages = []
+  const tick = async (at, i, choice = active) => {
+    const request = await step(subject, choice, at, ctrl, i)
+    messages.push(i === 1 ? request.messages[0] : { role: 'assistant', id: 'step-' + i, content: [] })
+    return call(adapter, { ...request, messages: [...messages] })
+  }
+  const first = await tick(0, 1)
+  const rapid = await tick(999, 2)
+  assert.deepEqual(rapid.request.messages.slice(0, -1), first.request.messages)
+  assert.equal(tail(await tick(1000, 3)), '<current_time_reminder>It is 1970-01-01T00:00:01.000Z.</current_time_reminder>')
+  assert.match(tail(await tick(half - 1, 4)), /^<current_time_reminder>/)
   assert.ok(tail(await tick(half, 5)).includes(new Date(day + half).toISOString()))
   const plain = await tick(half + 1, 6, normal)
   assert.equal(plain.wire, 'medium')

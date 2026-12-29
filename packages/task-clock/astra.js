@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { createClock, createTools, expired, limitReached, untilCheck } from './clock.js'
-import { projectPersistent } from './projection.js'
+import { maxCarriedSessions, projectPersistent } from './projection.js'
 import { intercept, isAstra, persistent, selected, targeted } from './astra-adapter.js'
 import { admitRecovery, idle, markLimit, recoveryCommand } from './recovery.js'
 
@@ -24,10 +24,9 @@ function declared(request, name) {
   return false
 }
 
-function switchPosition(messages, userID, tools) {
-  if (userID == null) return
-  const at = messages.findIndex(message => message.role === 'user' && message.id === userID)
+function switchPosition(messages, at, tools) {
   if (at < 0) return
+  const userID = messages[at].id
   // Earlier clock calls survive in history, but their request-only declarations
   // do not. A fresh switch must never place those declarations after the calls.
   for (const [index, message] of messages.entries()) {
@@ -142,13 +141,14 @@ function instructions(request, [read, sleep], clocks) {
 
 const tick = time => '<current_time_reminder>It is ' + time.time + '.</current_time_reminder>'
 
-function reminder(time, renewed, guidance) {
+function reminder(time, renewed, guidance, newTurn) {
   return [
-    '<persistent_mode>',
+    !renewed && '<persistent_mode>',
     guidance,
     'The task deadline is ' + time.deadline + (renewed ? '. This replaces the previous task deadline.' : '.'),
+    newTurn && 'This is a new task. Any fixed limit from the previous task no longer applies.',
     time.expiresAt !== undefined && 'Fixed limit: ' + new Date(time.expiresAt).toISOString() + '. It cannot renew. Leave time to report progress and any unfinished work.',
-    '</persistent_mode>',
+    !renewed && '</persistent_mode>',
     tick(time),
   ].filter(Boolean).join('\n')
 }
@@ -210,6 +210,9 @@ export function applyAstra(ctx, config) {
   const pending = new WeakMap()
   const previous = new WeakMap()
   const projections = new WeakMap()
+  // Only the previous completed main turn can seed a new one. Request-only
+  // reminders stay in this bounded in-process cache, not in the DSH log.
+  const carriedTurns = new Map()
   const baselines = new WeakMap()
   const signalSteps = new WeakMap()
   const messageSteps = new WeakMap()
@@ -241,13 +244,15 @@ export function applyAstra(ctx, config) {
     const proposed = await next()
     const route = modelSelection.provider
     const model = modelSelection.model
+    const root = primary(agent)
+    const carried = root && step === 1 ? carriedTurns.get(agent.session) : undefined
+    if (root) carriedTurns.delete(agent.session)
     if (signal.aborted || proposed.kind === 'reject') {
       finish(agent)
       return proposed
     }
     const saved = pending.get(agent)
     pending.delete(agent)
-    const root = primary(agent)
     const active = root && selected(config, modelSelection) && runtime.supports(modelSelection)
     const valid = active && saved && saved.provider === route && saved.model === model && !limitReached(saved.expiresAt)
     const { decision, restored } = admitRecovery(proposed, valid ? saved : undefined, route === config.legacyProvider)
@@ -272,7 +277,8 @@ export function applyAstra(ctx, config) {
     const token = Symbol()
     signalSteps.set(signal, token)
     steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, userID, modelSelection, token,
-      ...capture(agent, signal), issued: 0, accepted: 0,
+      carried: userID == null ? undefined : carried,
+      ...capture(agent, signal), attempt: 0, issued: 0, accepted: 0,
       duration, expiresAt: restored !== undefined ? saved.expiresAt : limits.get(signal) })
     // DSH normally omits identical request headers across turns. Ask it to
     // log a fresh header after admitting user input, including a steer or
@@ -295,17 +301,29 @@ export function applyAstra(ctx, config) {
       // Middleware can reject even a completed adapter stream. A retry may
       // be answered by middleware without ever reaching this adapter again.
       step.ordinary = undefined
+      step.submittedProjection = undefined
+      step.confirmedProjection = undefined
+      step.attempt++
       step.accepted = step.issued
-    } else if (event.type === 'assistant/message') {
-      // Only a committed response proves the effective effort. Selections,
-      // failed attempts and interrupted partial messages are not baselines.
-      if (step.ordinary && event.data.step === step.step && !event.data.interrupted) {
+    } else if (event.type === 'assistant/message' && event.data.step === step.step && !event.data.interrupted) {
+      // Only a committed response proves the effective effort and makes a
+      // submitted projection eligible to carry past this turn.
+      step.confirmedProjection = step.submittedProjection
+      if (step.ordinary) {
         const saved = baselines.get(session) ?? new Map()
         saved.set(step.ordinary.key, step.ordinary)
         baselines.set(session, saved)
       }
-    } else if (event.type === 'turn/end') finish(step.agent)
-    else if (event.data.step === step.step && event.type === 'step/start') {
+    } else if (event.type === 'turn/end') {
+      const projection = projections.get(step.signal)
+      if (step.active && !step.signal.aborted && event.data.reason?.kind === 'completed' &&
+          projection?.entries && projection === step.confirmedProjection) {
+        carriedTurns.delete(session)
+        carriedTurns.set(session, projection)
+        if (carriedTurns.size > maxCarriedSessions) carriedTurns.delete(carriedTurns.keys().next().value)
+      }
+      finish(step.agent)
+    } else if (event.data.step === step.step && event.type === 'step/start') {
       step.started = true
       if (step.active || step.hasShadow || clockScopes.has(session.id)) rememberScope(step.agent, step.summaryClocks)
       if (!step.active) return
@@ -322,6 +340,7 @@ export function applyAstra(ctx, config) {
   ctx.on('agent/disposed', ({ agent }) => {
     if (clockScopes.get(agent.session.id) === agentScopes.get(agent)) clockScopes.delete(agent.session.id)
     agentScopes.delete(agent)
+    carriedTurns.delete(agent.session)
     finish(agent)
   })
   ctx.tools.guard(({ agent, toolStep }) => {
@@ -397,9 +416,10 @@ export function applyAstra(ctx, config) {
           step.ordinary = ordinary
         } }
       }
+      const attempt = step.attempt
       function checkStep() {
         if (!runtime.live || !step.active || !step.started || !step.time || step.signal.aborted || find(step.agent) !== step ||
-            (preparedStep !== undefined && preparedStep !== step.token)) {
+            step.attempt !== attempt || (preparedStep !== undefined && preparedStep !== step.token)) {
           throw new Error('Astra Persistent has no active task clock for this step')
         }
         if (limitReached(step.expiresAt)) throw new Error(expired)
@@ -408,27 +428,31 @@ export function applyAstra(ctx, config) {
       // Choose the turn's projection on the first read of the stream.
       return { persistent: true, project() {
         checkStep()
-        return runtime.project(request, efforts, step)
+        return runtime.project(request, efforts, step, attempt)
       } }
     },
-    project(request, efforts, step) {
+    project(request, efforts, step, attempt) {
       const clocks = step.clocks.filter(clock => ownsDeclaration(request, clock, true))
       const guidance = instructions(request, tools, clocks)
       const previousProjection = projections.get(request.signal)
       const retained = previousProjection?.turn === step.turn ? previousProjection : undefined
       const completed = baselines.get(step.agent.session)?.get(routeKey(request))
-      const baseline = retained ? retained.baseline :
-        completed && completed.route === efforts.route ? completed.reasoningEffort : efforts.preferred
-      const stable = efforts.configurationUpdate === true && (baseline === undefined ||
-        (efforts.fixed.includes(baseline) && runtime.choices(request)?.fixed?.includes(baseline)))
+      const baseline = completed && completed.route === efforts.route ? completed.reasoningEffort : efforts.preferred
+      const stable = efforts.configurationUpdate === true
+      const userPosition = !retained && step.userID != null
+        ? request.messages.findIndex(message => message.role === 'user' && message.id === step.userID) : -1
       const projected = projectPersistent({
         messages: request.messages, time: step.time, turn: step.turn,
         route: [request.provider, request.model, efforts.route],
-        shape: [request.system, guidance, request.tools],
-        previous: retained, configurationUpdate: stable, baseline,
-        anchor: stable && !retained ? switchPosition(request.messages, step.userID, tools) : undefined,
-        content: (renewed, first) => first === false && !renewed
-          ? tick(step.time) : reminder(step.time, renewed, first ? guidance : undefined),
+        shape: [request.system, guidance, request.tools, clocks.map(tool => tool.name)],
+        previous: retained, carried: step.carried, userPosition,
+        configurationUpdate: stable, baseline,
+        replayStandard: !stable && request.provider !== config.legacyProvider,
+        validBaseline: value => value === undefined || (efforts.fixed?.includes(value) &&
+          runtime.choices(request)?.fixed?.includes(value)),
+        anchor: stable && !retained ? switchPosition(request.messages, userPosition, tools) : undefined,
+        content: (renewed, first, newTurn) => first === false && !renewed
+          ? tick(step.time) : reminder(step.time, renewed, stable && first ? guidance : undefined, newTurn),
       })
       // Requests built from the same prefix can reach the provider in either order.
       // Compare siblings even if the first response has already been extended by another request.
@@ -440,14 +464,16 @@ export function applyAstra(ctx, config) {
       const commit = () => {
         if (submitted) return
         submitted = true
-        if (find(step.agent) !== step || !step.started || !step.active || step.signal.aborted) return
+        if (find(step.agent) !== step || !step.started || !step.active || step.signal.aborted || step.attempt !== attempt) return
         const current = projections.get(request.signal)
         if (current === previousProjection) {
           batch.first = projected.state
           projections.set(request.signal, projected.state)
-        } else if (current?.configurationUpdate && !isDeepStrictEqual(batch.first, projected.state)) {
+          step.submittedProjection = projected.state
+        } else if (current?.entries && !isDeepStrictEqual(batch.first, projected.state)) {
           // Both requests were submitted. Their digests or clock projections disagree.
           projections.set(request.signal, { turn: step.turn, configurationUpdate: false })
+          step.submittedProjection = undefined
         }
       }
       if (!projected.state.configurationUpdate) {
@@ -489,6 +515,7 @@ export function applyAstra(ctx, config) {
     for (const step of steps.values()) clearTimeout(step.retryTimer)
     steps.clear()
     clockScopes.clear()
+    carriedTurns.clear()
     clock.dispose()
   })
 }

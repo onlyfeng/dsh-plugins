@@ -73,12 +73,12 @@ function checkHistory(reference, actual) {
   assert.equal(prefixLength(reference, actual), reference.length, 'pre-user history changed')
 }
 
-function checkContinuation(first, next, stable) {
+function checkContinuation(first, next, replay) {
   assert.deepEqual(fields(next), fields(first))
-  // Standard regenerates its final clock reminder. Stable replays it in place.
-  const kept = stable ? first.input : first.input.slice(0, -1)
+  // Older Standard implementations regenerate the final reminder on each tool step.
+  const kept = replay ? first.input : first.input.slice(0, -1)
   checkHistory(kept, next.input)
-  if (!stable) {
+  if (!replay) {
     for (const body of [first, next]) assert.match(body.input.at(-1).content, /^<persistent_mode>/)
     assert.equal(next.input[kept.length].type, 'function_call')
   }
@@ -92,7 +92,7 @@ function checkContinuation(first, next, stable) {
   assert.ok(next.input.indexOf(outputs[0]) > next.input.indexOf(calls[0]))
 }
 
-export function verifyPrefixTrial(cases, { label, arms, seed, native }) {
+export function verifyPrefixTrial(cases, { label, arms, seed, native }, replayStandard) {
   const seeds = seed ? cases(label + ' seed', 3) : []
   const warm = cases(label + ' warm', 3)
   const captures = cases(label + ' compare', 5)
@@ -181,7 +181,7 @@ export function verifyPrefixTrial(cases, { label, arms, seed, native }) {
   assert.equal(added.type, 'additional_tools')
   assert.deepEqual(added.tools.map(tool => tool.name), clocks)
   assert.deepEqual(user, ordinary.input[at])
-  checkContinuation(standard, next.standard, false)
+  checkContinuation(standard, next.standard, replayStandard)
   checkContinuation(stable, next.stable, true)
 
   // Negative controls on copies: a correct boundary alone must not pass.
@@ -195,6 +195,69 @@ export function verifyPrefixTrial(cases, { label, arms, seed, native }) {
   else changed.prompt_cache_key = 'unexpected'
   assert.throws(() => checkCacheFields(stable, changed), /prompt_cache_key changed/)
   console.log(`${label}: Stable preserved ${at}/${at} pre-user items; negative controls rejected.\n  ${rows.join('\n  ')}`)
+}
+
+export function verifyAcrossTurns(cases, prefix, stable) {
+  for (const kind of ['same', 'changed']) {
+    const label = prefix + 'carry ' + kind
+    const [first, last] = cases(label + ' first', 2)
+    const [next] = cases(label + ' second', 1)
+    assert.equal(prefixLength(last.input, next.input), last.input.length,
+      `${label}: completed turn was not preserved (${last.reasoning?.effort} -> ${next.reasoning?.effort})`)
+    checkHistory(first.input, last.input)
+    assert.deepEqual(fields(last), fields(first))
+    assert.deepEqual(fields(next), fields(last))
+    const cache = checkCacheFields(first, last, next)
+
+    const beforeUser = first.input.findIndex(prompt('probe ' + label + ' first'))
+    assert.ok(beforeUser >= 0)
+    const disabled = last.input.filter(item => updateItem(item) && item.reasoning.effort === 'disabled')
+    const batches = last.input.filter(toolItem)
+    if (stable) {
+      assert.notEqual(first.reasoning?.effort, 'disabled')
+      assert.equal(disabled.length, 1)
+      assert.equal(disabled[0], last.input[beforeUser - 2])
+      const clockBatches = batches.filter(item => item.tools.some(isClock))
+      assert.equal(clockBatches.length, 1)
+      assert.equal(clockBatches[0], last.input[beforeUser - 1])
+      assert.deepEqual(clockBatches[0].tools.map(tool => tool.name), clocks)
+      assert.ok(!(first.tools ?? []).some(isClock))
+    } else {
+      assert.equal(first.reasoning.effort, 'disabled')
+      assert.equal(disabled.length, 0)
+      assert.deepEqual([...first.tools ?? [], ...batches.flatMap(item => item.tools)].filter(isClock).map(tool => tool.name), clocks)
+    }
+
+    const deadline = /The task deadline is (\S+Z)\.( This replaces the previous task deadline\.)?/
+    const reminders = items => items.flatMap(item => {
+      const match = typeof item.content === 'string' && deadline.exec(item.content)
+      if (!match) return []
+      assert.equal(item.role, 'developer')
+      assert.match(item.content, /<current_time_reminder>/)
+      return [match]
+    })
+    const initial = reminders(last.input)
+    assert.equal(initial.length, 1)
+    assert.equal(initial[0][2], undefined)
+    const calls = last.input.filter(item => item.type === 'function_call')
+    const outputs = last.input.filter(item => item.type === 'function_call_output')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'clock_curr_time')
+    assert.equal(outputs.length, 1)
+    assert.equal(outputs[0].call_id, calls[0].call_id)
+    assert.ok(last.input.indexOf(outputs[0]) > last.input.indexOf(calls[0]))
+    const rest = next.input.slice(last.input.length)
+    const user = rest.findIndex(prompt('probe ' + label + ' second'))
+    assert.ok(user > 0)
+    assert.ok(rest.slice(0, user).some(item => item.role === 'assistant' && item.content[0]?.text === 'done'))
+    assert.ok(rest.every(item => !updateItem(item) && !toolItem(item) && !item.type?.startsWith('function_call')))
+    const replacement = reminders(rest)
+    assert.equal(replacement.length, 1)
+    assert.equal(replacement[0][2], ' This replaces the previous task deadline.')
+    assert.equal(Date.parse(replacement[0][1]) - Date.parse(initial[0][1]), kind === 'same' ? 0 : 1000)
+    assert.equal(reminders(rest.slice(user + 1)).length, 1)
+    console.log(`${prefix ? label : 'explicit ' + label}: ${stable ? 'Stable' : 'Standard'} kept ${common(last.input, next.input)} and replaced the deadline; ${cache}`)
+  }
 }
 
 export function verifyRewrite(cases) {
