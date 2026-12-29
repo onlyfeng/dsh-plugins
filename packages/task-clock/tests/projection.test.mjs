@@ -17,8 +17,9 @@ const clockNames = ['clock_curr_time', 'clock_sleep']
 function project(messages, time, previous, options = {}) {
   return projectPersistent({
     messages, time, previous, turn: 1, route: 'route', configurationUpdate: true,
-    baseline: 'high', anchor: previous ? undefined : 0, ...options,
+    baseline: 'high', anchor: previous ? undefined : 0,
     content: renewed => (renewed ? 'renewed:' : 'time:') + time.time + ':' + time.deadline,
+    ...options,
   })
 }
 
@@ -87,6 +88,36 @@ test('stable mode latches legacy after an ineligible start, rewrite or route cha
   assert.equal(nextTurn.state.configurationUpdate, true)
 })
 
+test('a carried projection wins over a fresh anchor only for a matching next-turn prefix', () => {
+  const time = { time: iso(start), deadline: iso(start + 1000) }
+  const original = [message('old task')]
+  const prior = project(original, time)
+  const next = [...original, message('new task')]
+  const options = { turn: 2, carried: prior.state, userPosition: 1, baseline: 'low' }
+  const replay = project(next, time, undefined, { ...options, anchor: undefined })
+  assert.deepEqual(replay.messages.slice(0, prior.messages.length), prior.messages)
+  assert.equal(replay.state.anchor, 0)
+  assert.equal(replay.state.baseline, 'high')
+  // Clock resolution or a fixed cap can yield the same UTC deadline twice.
+  assert.match(replay.messages.at(-1).content[0].text, /^renewed:/)
+  assert.deepEqual(project(next, time, replay.state, options), replay)
+  for (const [history, now, change] of [
+    [[message('rewritten'), next[1]], time, {}],
+    [next, { ...time, time: iso(start - 1) }, {}],
+    [next, time, { userPosition: 0 }],
+    [next, time, { turn: 3 }],
+    [next, time, { route: 'different' }],
+    [next, time, { validBaseline: id => id === 'low' }],
+  ]) {
+    const fresh = project(history, now, undefined, { ...options, anchor: 1, ...change })
+    assert.equal(fresh.state.anchor, 1)
+    assert.equal(fresh.state.baseline, 'low')
+    assert.equal(fresh.state.entries.length, 1)
+    assert.equal(fresh.messages[1].content[0].text, configurationUpdateMarker)
+    assert.doesNotMatch(fresh.messages.at(-1).content[0].text, /^renewed:/)
+  }
+})
+
 test('reminder eviction retains the anchor and current renewed deadline', () => {
   assert.equal(maxProjectedReminders, 64)
   const messages = [message('work')]
@@ -111,6 +142,32 @@ test('reminder eviction retains the anchor and current renewed deadline', () => 
   assert.match(final.messages.at(-1).content[0].text, /time:/)
   assert.ok(final.messages.some(item => item.content[0].text.startsWith('renewed:') && item.content[0].text.endsWith(iso(deadline))))
   assert.equal(final.messages.filter(item => item.content[0].text === configurationUpdateMarker).length, 1)
+})
+
+test('eviction during a renewal keeps the new-task notice overriding the earlier fixed limit', () => {
+  const minutes = 60_000
+  const messages = [message('task with a fixed limit')]
+  const prior = project(messages, { time: iso(start), deadline: iso(start + minutes) }, undefined, {
+    content: () => 'earlier fixed limit',
+  })
+  messages.push(message('task with a rolling deadline'))
+  const expiry = start + 24 * 60 * minutes
+  const content = (renewed, _first, newTurn) => newTurn ? 'clear earlier fixed limit' : renewed ? 'rolling renewal' : 'tick'
+  const opts = { turn: 2, carried: prior.state, userPosition: 1, content }
+  let current = project(messages, { time: iso(start + minutes), deadline: iso(expiry) }, undefined, opts)
+  for (let i = 2; i < maxProjectedReminders; i++) {
+    messages.push(message('step ' + i))
+    current = project(messages, { time: iso(start + i * minutes), deadline: iso(expiry) }, current.state, opts)
+  }
+  assert.equal(current.state.entries.length, maxProjectedReminders)
+  messages.push(message('renew the rolling budget'))
+  const after = project(messages, { time: iso(start + 12 * 60 * minutes), deadline: iso(expiry + 12 * 60 * minutes) },
+    current.state, opts)
+  assert.deepEqual(after.state.entries.map(entry => entry.content), [
+    'earlier fixed limit', 'clear earlier fixed limit', 'rolling renewal',
+  ])
+  assert.equal(after.state.entries[1].at, 2)
+  assert.equal(after.state.entries.at(-1).deadline, iso(expiry + 12 * 60 * minutes))
 })
 
 test('rapid steps, multiple renewals and clock rollback do not move a switch or revive a retired prefix', () => {
@@ -251,7 +308,7 @@ test('unexpected payloads never turn an anchored request into an unannounced pro
   assert.equal(body.input[2].content, configurationUpdateMarker)
 })
 
-test('standard mode and latched fallback skip hashing the transcript', () => {
+test('latched fallback and non-replaying routes skip hashing the transcript', () => {
   const time = { time: iso(start), deadline: iso(start + 1000) }
   const messages = [{ ...message('text'), toJSON() { assert.fail('unexpected history scan') } }]
   const first = project(messages, time, undefined, { configurationUpdate: false })

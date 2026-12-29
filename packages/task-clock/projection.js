@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 
 export const maxProjectedReminders = 64
+export const maxCarriedSessions = 512
 // A literal in the user's history must never become a control instruction.
 export const configurationUpdateMarker = '<dsh_task_clock_configuration_update:' + randomUUID() + '>'
 
@@ -10,19 +11,29 @@ const update = text => ({
 const record = value => value && typeof value === 'object' && !Array.isArray(value)
 
 export function projectPersistent(input) {
-  const { messages, time, turn, configurationUpdate, baseline, content } = input
-  const previous = input.previous?.turn === turn ? input.previous : undefined
+  const { messages, time, turn, configurationUpdate, replayStandard, baseline, content } = input
   const fallback = () => ({
     messages: [...messages, update(content(false))],
     state: { turn, configurationUpdate: false },
   })
-  const anchor = previous ? previous.anchor : input.anchor
-  if (!configurationUpdate || !Number.isInteger(anchor) || messages[anchor]?.role !== 'user' ||
-      (previous && (!previous.configurationUpdate || messages.length < previous.length ||
-        time.time < previous.entries.at(-1).now))) return fallback()
+  const live = input.previous?.turn === turn ? input.previous : undefined
+  if (!configurationUpdate && !replayStandard) return fallback()
+  const validBaseline = input.validBaseline ?? (() => true)
+  const canReplay = state => state?.entries && state.configurationUpdate === configurationUpdate &&
+    messages.length >= state.length && time.time >= state.entries.at(-1).now &&
+    (!configurationUpdate || validBaseline(state.baseline))
+  if (live && !canReplay(live)) return fallback()
+  // A carried anchor may precede historical clock calls. It takes priority
+  // over a fresh anchor, but only for an immediately following user turn.
+  const carried = !live && input.carried?.turn === turn - 1 && canReplay(input.carried) &&
+    input.userPosition >= input.carried.length ? input.carried : undefined
+  const fresh = () => !configurationUpdate || (validBaseline(baseline) &&
+    Number.isInteger(input.anchor) && messages[input.anchor]?.role === 'user')
+  if (!live && !carried && !fresh()) return fallback()
 
-  // Check the old prefix while hashing the live transcript once. Standard
-  // requests and latched fallbacks never serialize the conversation here.
+  // Hash the live transcript once, retaining only its digest and insertion
+  // positions. A latched fallback never scans or serializes the history.
+  let previous = live ?? carried
   const hash = createHash('sha256').update(JSON.stringify([input.route, input.shape]))
   let prefix
   for (const [index, message] of messages.entries()) {
@@ -30,34 +41,44 @@ export function projectPersistent(input) {
     hash.update(JSON.stringify(message))
   }
   const digest = hash.digest('hex')
-  if (previous && previous.digest !== (prefix ?? digest)) return fallback()
+  if (previous && previous.digest !== (prefix ?? digest)) {
+    if (live || !fresh()) return fallback()
+    previous = undefined
+  }
 
+  const newTurn = !!previous && previous === carried
   let entries = previous ? [...previous.entries] : []
+  const renewed = !!previous && (newTurn || previous.deadline !== time.deadline)
   const last = entries.at(-1)
-  const renewed = !!previous && previous.deadline !== time.deadline
   if (!previous || renewed || (messages.length > previous.length && time.time !== last.now)) {
     if (entries.length >= maxProjectedReminders) {
       const first = entries[0]
-      const current = entries.findLast(entry => entry.deadline === time.deadline)
-      entries = [first, ...(current && current !== first ? [current] : [])]
+      // A new-task notice cancels any fixed limit printed in the first item.
+      // A later rolling renewal cannot stand in for that notice.
+      const boundary = !newTurn && entries.findLast(entry => entry.newTurn)
+      const current = !renewed && entries.findLast(entry => entry.deadline === time.deadline)
+      entries = entries.filter(entry => entry === first || entry === boundary || entry === current)
     }
     entries.push({
-      at: messages.length, now: time.time, content: content(renewed, !entries.length),
+      at: messages.length, now: time.time, content: content(renewed, !entries.length, newTurn),
       ...(!entries.length || renewed ? { deadline: time.deadline } : {}),
+      ...(newTurn ? { newTurn } : {}),
     })
   }
 
-  const result = [...messages]
-  for (const [index, entry] of entries.entries()) {
-    result.splice(entry.at + index, 0, update(entry.content))
+  const anchor = previous ? previous.anchor : input.anchor
+  const result = []
+  for (let at = 0, index = 0; at <= messages.length; at++) {
+    while (entries[index]?.at === at) result.push(update(entries[index++].content))
+    // Switch directly before the original initiating user, not before a clock tick.
+    if (configurationUpdate && at === anchor) result.push(update(configurationUpdateMarker))
+    if (at < messages.length) result.push(messages[at])
   }
-  // Switch before the initiating user, independent of the post-input clock.
-  result.splice(anchor, 0, update(configurationUpdateMarker))
   return {
     messages: result,
     state: {
       turn, anchor, length: messages.length, digest, deadline: time.deadline,
-      configurationUpdate: true, baseline: previous ? previous.baseline : baseline, entries,
+      configurationUpdate, baseline: previous ? previous.baseline : baseline, entries,
     },
   }
 }

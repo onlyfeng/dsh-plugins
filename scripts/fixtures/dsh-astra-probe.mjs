@@ -67,6 +67,35 @@ async function checkReplay(ctx, path, native = false) {
   } finally { await handle.dispose() }
 }
 
+async function checkAcrossTurns(ctx, path, prefix) {
+  for (const [kind, delay] of [['same', 0], ['changed', 1000]]) {
+    const handle = await ctx.agents.create({
+      sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...path, reasoningEffort: 'persistent' },
+    })
+    const { agent } = handle
+    const now = Date.now
+    let at = now()
+    const label = `probe ${prefix}carry ${kind}`
+    try {
+      // DSH records step/start with Date.now(). Hold it still to exercise equal deadlines deterministically.
+      Date.now = () => at
+      const first = await run(ctx, agent, label + ' first')
+      at += delay
+      const second = await run(ctx, agent, label + ' second')
+      assert.deepEqual(second.filter(e => e.type === 'turn/end').map(e => e.data.reason.kind), ['completed', 'completed'])
+      const toolEvents = events => events.filter(e => e.type === 'tool/call' || e.type === 'tool/result')
+      const invoked = toolEvents(first)
+      assert.deepEqual(invoked.map(e => e.type), ['tool/call', 'tool/result'])
+      assert.equal(invoked[0].data.name, 'clock_curr_time')
+      assert.deepEqual(toolEvents(second), invoked)
+      assert.ok(await ctx.sessions.flush(agent.session))
+      const injected = /persistent_mode|current_time_reminder|dsh_task_clock_configuration_update|This replaces the previous task deadline/
+      assert.doesNotMatch(JSON.stringify(await agent.session.readEvents()), injected)
+      assert.doesNotMatch(JSON.stringify(agent.session.deriveMessages()), injected)
+    } finally { Date.now = now; await handle.dispose() }
+  }
+}
+
 // Each arm gets its own session, but identical messages and tool call IDs.
 async function comparePrefixes(ctx, path, { label, arms, seed }) {
   const settings = ctx.get('settings')
@@ -423,7 +452,8 @@ async function checkStableBoundaries(ctx) {
   }
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings, prefixTrials }) {
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings, prefixTrials, acrossTurns }) {
+  if (exerciseSettings && acrossTurns) await checkAcrossTurns(ctx, { ...route, provider: 'transition' }, '')
   if (boundaries && exerciseSettings && stable) await checkStableBoundaries(ctx)
   if (exerciseSettings && overrides) await checkOverrides(ctx, 'transition', '')
   if (exerciseSettings && overrides && stable) await checkOrdinaryRetry(ctx)
@@ -432,6 +462,7 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
   // Gate only on catalog membership, never on our own injected effort.
   if (exerciseSettings && (await ctx.llm.listModels('openai')).some(item => item.id === route.model)) {
     const inherited = { ...selection, provider: 'openai' }
+    if (acrossTurns) await checkAcrossTurns(ctx, inherited, 'native ')
     if (overrides) await checkOverrides(ctx, inherited.provider, 'native ')
     if (scopedTools) await checkSummaryTools(ctx, inherited.provider, inherited.model, 'native summary tools', boundaries)
     if (stable && boundaries) {

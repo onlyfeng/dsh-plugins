@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import semver from 'semver'
-import { checkCacheFields, prefixReply, prefixTrials, verifyPrefixTrial, verifyRewrite } from './astra-prefix-comparison.mjs'
+import { checkCacheFields, prefixReply, prefixTrials, verifyAcrossTurns, verifyPrefixTrial, verifyRewrite } from './astra-prefix-comparison.mjs'
 import { profileSandbox } from './profile-sandbox.mjs'
 
 const install = process.argv[2] ?? process.env.DSH_INSTALL_DIR
@@ -33,6 +33,8 @@ const boundaries = semver.gte(clock.version, '0.6.3')
 if (stable) assert.ok(semver.gte(clock.version, '0.6.0'), 'Stable prefix verification requires task clock 0.6.0 or newer.')
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
+const projection = join(source, 'projection.js')
+const acrossTurns = existsSync(projection) && Number.isInteger((await import(pathToFileURL(projection).href)).maxCarriedSessions)
 const sandbox = profileSandbox('probe')
 const { home: root, profile } = sandbox
 const cwd = join(root, 'checkout')
@@ -52,7 +54,7 @@ function replyItem(i, scenario, attempt, id) {
     type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id, name, arguments: JSON.stringify(args),
   })
   if (scenario) {
-    if ((switches.has(scenario) || scenario === 'probe restrict') && attempt === 1 ||
+    if ((switches.has(scenario) || scenario === 'probe restrict' || /^probe (?:native )?carry (?:same|changed) first$/.test(scenario)) && attempt === 1 ||
         scenario === 'probe hot' && attempt <= 2 || scenario === 'probe rewrite' && attempt <= 3) return invoke('clock_curr_time')
   } else if (i === 0 || (stable && i === 101)) return invoke('clock_curr_time')
   else if (stable && i === 102) return invoke('clock_sleep', { duration_ms: 1 })
@@ -80,7 +82,7 @@ const server = createServer(async (req, res) => {
   // Route new transition cases by the initiating input, independently of
   // the older version-gated sequence and of the number of tool steps.
   let scenario, attempt
-  if (request.routeHeader === 'transition' || ((stable || scopedTools) && list === inherited)) {
+  if (request.routeHeader === 'transition' || ((stable || scopedTools || acrossTurns) && list === inherited)) {
     scenario = request.body.input.filter(item => item.role === 'user').flatMap(item => item.content)
       .findLast(part => part.text?.startsWith('probe '))?.text
   }
@@ -176,7 +178,7 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy', astraConfigurationUpdate: stable } }
       : { id: 'task-clock', disabled: false, config: { astraConfigurationUpdate: stable } },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, prefixTrials, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, prefixTrials, acrossTurns, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -273,16 +275,18 @@ try {
     assert.equal(additional.length, Number(anchored))
     assert.equal(names.filter(name => name === 'clock_curr_time').length, Number(active))
     assert.equal(names.filter(name => name === 'clock_sleep').length, Number(active && i !== 17))
-    const ticks = body.input.filter(item => typeof item.content === 'string' && item.content.includes('<persistent_mode>'))
-    assert.equal(ticks.length > 0, active)
+    const clockText = body.input.flatMap(item => typeof item.content === 'string' ? [item.content] : [])
+    // A replacement can be newer than the retained, tagged reminder.
+    const latest = clockText.findLast(text => text.includes('The task deadline is '))
+    assert.equal(clockText.some(text => text.includes('<persistent_mode>')), active)
+    assert.equal(latest !== undefined, active)
     assert.equal(JSON.stringify(body.input).includes('dsh_task_clock_configuration_update'), false)
     if (!active) return
-    const latest = ticks.at(-1).content
     const instructions = limits ? JSON.stringify([body.instructions, ...body.input]) : latest
     assert.equal(instructions.includes('Use clock_sleep'), i !== 17)
     if (limits) {
       if (!anchored) assert.doesNotMatch(latest, /clock_sleep|clock_curr_time/)
-      assert.equal(latest.includes('Fixed limit'), i >= 24 && i <= 27)
+      assert.equal(latest.includes('Fixed limit'), i >= 24 && i <= 27, `request ${i}: fixed limit`)
     }
     if (anchored) {
       assert.equal(configurations[0].reasoning.effort, 'disabled')
@@ -292,7 +296,12 @@ try {
       assert.equal(body.input.slice(0, at).some(item =>
         item.type === 'function_call' && item.name?.startsWith('clock_')), false)
       assert.equal((body.tools ?? []).some(tool => tool.name.startsWith('clock_')), false)
-    } else assert.equal(body.input.at(-1).role, 'developer')
+    } else {
+      // At the same tick, replay can leave a tool result or a steer after the retained reminder.
+      const tail = body.input.at(-1)
+      assert.ok(tail.role === 'developer' || (acrossTurns && (tail.type === 'function_call_output' || tail.role === 'user')),
+        `request ${i}: unexpected tail ${tail.role ?? tail.type}`)
+    }
     assert.doesNotMatch(JSON.stringify(body), /astraMaxDurationMs|expiresAt/)
     assert.match(latest, /<current_time_reminder>/)
     const deadline = /The task deadline is (.+Z)\./.exec(latest)?.[1]
@@ -364,19 +373,21 @@ try {
       }
     }
   }
+  const cases = (name, count, expectedModel = model) => {
+    const group = transitions.get('probe ' + name)
+    assert.equal(group?.length, count, name)
+    return group.map(({ body, credential, path, routeHeader }) => {
+      assert.equal(credential, true)
+      assert.equal(routeHeader, name.startsWith('native ') ? 'inherited' : 'transition')
+      assert.equal(path, '/v1/responses')
+      assert.equal(body.model, expectedModel)
+      assert.doesNotMatch(JSON.stringify(body), /dsh_task_clock_configuration_update/)
+      return body
+    })
+  }
+  const carryRoutes = acrossTurns ? (skipInherited ? [''] : ['', 'native ']) : []
+  for (const prefix of carryRoutes) verifyAcrossTurns(cases, prefix, stable)
   if (stable) {
-    const cases = (name, count, expectedModel = model) => {
-      const group = transitions.get('probe ' + name)
-      assert.equal(group?.length, count, name)
-      return group.map(({ body, credential, path, routeHeader }) => {
-        assert.equal(credential, true)
-        assert.equal(routeHeader, name.startsWith('native ') ? 'inherited' : 'transition')
-        assert.equal(path, '/v1/responses')
-        assert.equal(body.model, expectedModel)
-        assert.doesNotMatch(JSON.stringify(body), /dsh_task_clock_configuration_update/)
-        return body
-      })
-    }
     const [failed] = cases('failed', 1)
     const [implicit] = cases('implicit', 1)
     const [implicitSwitch] = cases('implicit switch', 1)
@@ -395,7 +406,7 @@ try {
     }
     const trials = prefixTrials.filter(trial => !trial.native || !skipInherited)
     if (boundaries) {
-      for (const trial of trials) verifyPrefixTrial(cases, trial)
+      for (const trial of trials) verifyPrefixTrial(cases, trial, acrossTurns)
       verifyRewrite(cases)
       cases('indexed refusal', 1)
       const [retried] = cases('stable boundaries', 1)
@@ -404,7 +415,8 @@ try {
       assert.deepEqual(tools.filter(tool => tool.name.startsWith('clock_')).map(tool => tool.name), ['clock_curr_time'])
     }
     const trialCases = trials.reduce((count, trial) => count + (trial.seed ? 3 : 2), 0)
-    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries + overrideCases + middlewareCases + (boundaries ? 4 + trialCases : 0))
+    assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries + overrideCases + middlewareCases +
+      (boundaries ? 4 + trialCases : 0) + 4 * carryRoutes.length)
     if (!skipInherited) {
       const [compact] = cases('compaction', 1, 'other')
       const declared = [...compact.tools ?? [], ...compact.input.flatMap(item => item.tools ?? [])]
