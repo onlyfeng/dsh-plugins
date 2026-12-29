@@ -1,6 +1,6 @@
 {
   "name": "@onlyfeng/dsh-session-header",
-  "version": "0.1.2-dsh04.1",
+  "version": "0.1.2-dsh04.2",
   "description": "Send a session ID only to explicitly selected pi-ai endpoints.",
   "type": "module",
   "license": "MIT",
@@ -37,7 +37,7 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": "0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.1 <=0.4.0"
   },
   "dsh": {
     "bundle": {

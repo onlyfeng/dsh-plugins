@@ -7,7 +7,7 @@
       },
       "dist-tags": {
         "latest": "0.1.5",
-        "next": "0.2.0-rc.6"
+        "next": "0.2.0-rc.7"
       }
     },
     "@onlyfeng/dsh-forge-gitlab-project": {
@@ -17,7 +17,7 @@
       },
       "dist-tags": {
         "latest": "0.1.4",
-        "next": "0.1.5-dsh04.1"
+        "next": "0.1.5-dsh04.2"
       }
     },
     "@onlyfeng/dsh-ocr-team": {
@@ -27,7 +27,7 @@
       },
       "dist-tags": {
         "latest": "0.1.4",
-        "next": "0.1.5-dsh04.1"
+        "next": "0.1.5-dsh04.2"
       }
     },
     "@onlyfeng/dsh-team-coop": {
@@ -37,7 +37,7 @@
       },
       "dist-tags": {
         "latest": "0.1.4",
-        "next": "0.1.5-dsh04.1"
+        "next": "0.1.5-dsh04.2"
       }
     },
     "@onlyfeng/dsh-web-search-gateway": {
@@ -47,7 +47,7 @@
       },
       "dist-tags": {
         "latest": "0.2.4",
-        "next": "0.2.5-dsh04.1"
+        "next": "0.2.5-dsh04.2"
       }
     },
     "@onlyfeng/dsh-session-header": {
@@ -57,7 +57,7 @@
       },
       "dist-tags": {
         "latest": "0.1.1",
-        "next": "0.1.2-dsh04.1"
+        "next": "0.1.2-dsh04.2"
       }
     },
     "@onlyfeng/dsh-task-clock": {
@@ -67,7 +67,7 @@
       },
       "dist-tags": {
         "latest": "0.6.3",
-        "next": "0.6.4-dsh04.1"
+        "next": "0.6.4-dsh04.2"
       }
     },
     "@onlyfeng/dsh-image-generate": {
@@ -77,7 +77,7 @@
       },
       "dist-tags": {
         "latest": "0.1.1",
-        "next": "0.1.2-dsh04.1"
+        "next": "0.1.2-dsh04.2"
       }
     }
   },
@@ -399,6 +399,54 @@
       "version": "0.1.2-dsh04.1",
       "path": "packages/image-generate",
       "commit": "bd9322a33f0845986b1d71f9e5555f5624cc2b30"
+    },
+    {
+      "name": "@onlyfeng/dsh-web-search-gateway",
+      "version": "0.2.5-dsh04.2",
+      "path": "packages/web-search-gateway",
+      "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
+    },
+    {
+      "name": "@onlyfeng/dsh-session-header",
+      "version": "0.1.2-dsh04.2",
+      "path": "packages/session-header",
+      "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
+    },
+    {
+      "name": "@onlyfeng/dsh-task-clock",
+      "version": "0.6.4-dsh04.2",
+      "path": "packages/task-clock",
+      "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
+    },
+    {
+      "name": "@onlyfeng/dsh-forge-gitlab",
+      "version": "0.2.0-rc.7",
+      "path": "packages/forge-gitlab",
+      "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
+    },
+    {
+      "name": "@onlyfeng/dsh-forge-gitlab-project",
+      "version": "0.1.5-dsh04.2",
+      "path": "packages/forge-gitlab-project",
+      "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
+    },
+    {
+      "name": "@onlyfeng/dsh-ocr-team",
+      "version": "0.1.5-dsh04.2",
+      "path": "packages/ocr-team",
+      "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
+    },
+    {
+      "name": "@onlyfeng/dsh-team-coop",
+      "version": "0.1.5-dsh04.2",
+      "path": "packages/team-coop",
+      "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
+    },
+    {
+      "name": "@onlyfeng/dsh-image-generate",
+      "version": "0.1.2-dsh04.2",
+      "path": "packages/image-generate",
+      "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
     }
   ]
 }

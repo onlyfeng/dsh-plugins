@@ -1,6 +1,6 @@
 {
   "name": "@onlyfeng/dsh-forge-gitlab-project",
-  "version": "0.1.5-dsh04.1",
+  "version": "0.1.5-dsh04.2",
   "description": "Choose open GitLab merge requests from the session project and link them to its change request panel",
   "type": "module",
   "license": "MIT",
@@ -35,7 +35,7 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": "0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.1 <=0.4.0"
   },
   "dsh": {
     "bundle": {

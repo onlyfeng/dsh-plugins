@@ -1,6 +1,6 @@
 {
   "name": "@onlyfeng/dsh-ocr-team",
-  "version": "0.1.5-dsh04.1",
+  "version": "0.1.5-dsh04.2",
   "description": "Import published Open Code Review findings into a DeepSeek Harness Team board for a configured GitLab checkout",
   "type": "module",
   "license": "MIT",
@@ -37,7 +37,7 @@
     "@deepseek-ai/schemastery": "3.21.0"
   },
   "engines": {
-    "dsh": "0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.1 <=0.4.0"
   },
   "dsh": {
     "bundle": {

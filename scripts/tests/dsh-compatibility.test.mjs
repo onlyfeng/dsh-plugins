@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import semver from 'semver'
-import { profilePluginsFor, profileSandbox, remainingVersions, smokePackagesFor, threeVersions } from '../profile-sandbox.mjs'
+import { candidateRange, profilePluginsFor, profileSandbox, remainingVersions, smokePackagesFor, threeVersions } from '../profile-sandbox.mjs'
 
 test('profile cleanup detaches package junctions even after partial setup', t => {
   const source = mkdtempSync(join(tmpdir(), 'dsh-fixture-'))
@@ -50,7 +50,10 @@ test('the full 0.4 profile requires all eight packages without changing the focu
   const plan = profilePluginsFor(host, false, true)
   assert.deepEqual(plan, { three: false, required: [...Object.keys(remainingVersions), ...Object.keys(threeVersions)], optional: [] })
   assert.throws(() => profilePluginsFor(host, true, true), /Use --all only/)
-  for (const other of ['0.3.0-rc.3', '0.4.0-rc.2', '0.4.0']) {
+  for (const supported of ['0.4.0-rc.2', '0.4.0-rc.10', '0.4.0']) {
+    assert.deepEqual(profilePluginsFor(supported, false, true), plan)
+  }
+  for (const other of ['0.3.0-rc.3', '0.4.0-alpha.3', '0.4.1-alpha.1', '0.5.0']) {
     assert.throws(() => profilePluginsFor(other, false, true), /Use --all only/)
   }
   const workspacePackages = new URL('../../packages/', import.meta.url)
@@ -61,24 +64,24 @@ test('the full 0.4 profile requires all eight packages without changing the focu
 test('the focused profile requires all three plugins, never the legacy Forge bundle', () => {
   const expected = { three: true, required: ['web-search-gateway', 'session-header', 'task-clock'], optional: [] }
   assert.deepEqual(profilePluginsFor('0.4.0-rc.1'), expected)
-  for (const version of ['0.3.0-rc.2', '0.3.0-rc.5', '0.3.0', '0.4.0-rc.1']) {
+  for (const version of ['0.3.0-rc.2', '0.3.0-rc.5', '0.3.0', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.0']) {
     assert.deepEqual(profilePluginsFor(version, true), expected, version)
   }
   for (const version of ['0.3.0-rc.1', '0.3.1-0', '0.3.1']) {
     assert.throws(() => profilePluginsFor(version, true), /No matching smoke profile/)
   }
-  for (const version of ['0.4.0-0', '0.4.0-rc.2', '0.4.0', '1.0.0']) {
+  for (const version of ['0.4.0-0', '0.4.0-alpha.3', '0.4.1-alpha.1', '0.4.1', '1.0.0']) {
     for (const three of [false, true]) assert.throws(() => profilePluginsFor(version, three), /No matching smoke profile/)
   }
 })
 
 for (const [key, { legacy, candidate }] of Object.entries({ ...threeVersions, ...remainingVersions })) {
-  test(`${key} retains its stable latest and publishes a next candidate only for DSH 0.4.0-rc.1`, () => {
+  test(`${key} retains its stable latest and publishes a next candidate only within the DSH 0.4.0 release line`, () => {
     const plugin = manifest(key)
     assert.equal(plugin.name, `@onlyfeng/dsh-${key}`)
     assert.equal(plugin.version, candidate)
     assert.notEqual(plugin.private, true)
-    assert.equal(plugin.engines.dsh, '0.4.0-rc.1')
+    assert.equal(plugin.engines.dsh, candidateRange)
     const pin = releases.find(pin => pin.name === plugin.name && pin.version === candidate)
     const entry = listing(key)
     // The GitLab reader also had an older release candidate on the 0.3 line.
@@ -96,8 +99,12 @@ for (const [key, { legacy, candidate }] of Object.entries({ ...threeVersions, ..
       assert.equal(matches[0]?.version, legacy, host)
       assert.equal(matches.find(version => semver.prerelease(version.version) === null)?.version, stable, host)
     }
-    assert.deepEqual(entry.versions.filter(version => compatible(version, '0.4.0-rc.1')).map(version => version.version), [candidate])
-    for (const host of ['0.2.2-rc.5', '0.3.0', '0.3.1', '0.4.0-0', '0.4.0-rc.2', '0.4.0', '1.0.0']) {
+    const previous = key === 'forge-gitlab' ? '0.2.0-rc.6' : candidate.replace(/-dsh04\.2$/, '-dsh04.1')
+    for (const host of ['0.4.0-rc.1', '0.4.0-rc.2', '0.4.0-rc.10', '0.4.0']) {
+      assert.deepEqual(entry.versions.filter(version => compatible(version, host)).map(version => version.version),
+        host === '0.4.0-rc.1' ? [candidate, previous] : [candidate], host)
+    }
+    for (const host of ['0.2.2-rc.5', '0.3.0', '0.3.1', '0.4.0-0', '0.4.0-alpha.3', '0.4.1-alpha.1', '0.4.1', '1.0.0']) {
       assert.equal(compatible(published, host), false, host)
     }
   })
@@ -131,7 +138,7 @@ test('focused smoke admits only complete installs from the matching host lane', 
       install(host, (name, pkg) => name === key ? { ...pkg, version: '0.0.0' } : pkg)
       assert.throws(() => plan(host), /Expected @onlyfeng\/dsh-/)
       install(host, (name, pkg) => name === key ? { ...pkg, engines: { dsh: candidate === host ? '>=0.3.0' : candidate } } : pkg)
-      assert.throws(() => plan(host), host === candidate ? /must pin DSH/ : /requires DSH/)
+      assert.throws(() => plan(host), host === candidate ? /must declare DSH/ : /requires DSH/)
       if (host === candidate) {
         install(host, (name, pkg) => name === key ? { ...pkg, private: true } : pkg)
         assert.throws(() => plan(host), /must be a publishable candidate/)
@@ -167,9 +174,9 @@ for (const key of [...original, ...optional]) {
 test('image generation accepts the same DSH and npm tools peer versions', () => {
   const plugin = manifest('image-generate')
   const tools = plugin.peerDependencies['@deepseek-ai/dsh-tools']
-  assert.equal(tools, '0.4.0-rc.1')
+  assert.equal(tools, candidateRange)
   for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0',
-    '0.3.1-0', '0.3.1-rc.1', '0.3.1', '0.4.0-rc.1', '0.4.0']) {
+    '0.3.1-0', '0.3.1-rc.1', '0.3.1', '0.4.0-alpha.3', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.0-rc.10', '0.4.0', '0.4.1-alpha.1', '0.4.1']) {
     assert.equal(semver.satisfies(version, tools),
       semver.satisfies(version, plugin.engines.dsh, { includePrerelease: true }), version)
   }
