@@ -58,18 +58,28 @@ test('the focused profile requires all three plugins, never the legacy Forge bun
   }
 })
 
-for (const [key, { candidate }] of Object.entries(threeVersions)) {
-  test(`${key} is a private candidate for DSH 0.4.0-rc.1 only`, () => {
+for (const [key, { legacy, candidate }] of Object.entries(threeVersions)) {
+  test(`${key} retains its legacy latest and publishes a next candidate only for DSH 0.4.0-rc.1`, () => {
     const plugin = manifest(key)
     assert.equal(plugin.name, `@onlyfeng/dsh-${key}`)
     assert.equal(plugin.version, candidate)
-    assert.equal(plugin.private, true)
+    assert.notEqual(plugin.private, true)
     assert.equal(plugin.engines.dsh, '0.4.0-rc.1')
-    assert.ok(!releases.some(pin => pin.name === plugin.name && pin.version === candidate))
-    assert.ok(!listing(key).versions.some(entry => entry.version === candidate))
-    for (const version of ['0.2.2-rc.5', '0.3.0-rc.5', '0.3.0', '0.3.1', '0.4.0-0',
-      '0.4.0-rc.1', '0.4.0-rc.2', '0.4.0', '1.0.0']) {
-      assert.equal(semver.satisfies(version, plugin.engines.dsh, { includePrerelease: true }), version === '0.4.0-rc.1', version)
+    const pin = releases.find(pin => pin.name === plugin.name && pin.version === candidate)
+    const entry = listing(key)
+    assert.deepEqual(entry['dist-tags'], { latest: legacy, next: candidate })
+    const published = entry.versions.find(version => version.version === candidate)
+    assert.equal(published?.source.type, 'git')
+    assert.equal(published.source.commit, pin?.commit)
+    assert.equal(published.source.path, pin?.path)
+    assert.equal(published.engines.dsh, plugin.engines.dsh)
+    const compatible = (version, host) => semver.satisfies(host, version.engines.dsh, { includePrerelease: true })
+    for (const host of ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.5']) {
+      assert.equal(entry.versions.find(version => compatible(version, host))?.version, legacy, host)
+    }
+    assert.deepEqual(entry.versions.filter(version => compatible(version, '0.4.0-rc.1')).map(version => version.version), [candidate])
+    for (const host of ['0.2.2-rc.5', '0.3.0', '0.3.1', '0.4.0-0', '0.4.0-rc.2', '0.4.0', '1.0.0']) {
+      assert.equal(compatible(published, host), false, host)
     }
   })
 }
@@ -104,8 +114,8 @@ test('focused smoke admits only complete installs from the matching host lane', 
       install(host, (name, pkg) => name === key ? { ...pkg, engines: { dsh: candidate === host ? '>=0.3.0' : candidate } } : pkg)
       assert.throws(() => plan(host), host === candidate ? /must pin DSH/ : /requires DSH/)
       if (host === candidate) {
-        install(host, (name, pkg) => name === key ? { ...pkg, private: false } : pkg)
-        assert.throws(() => plan(host), /must be private/)
+        install(host, (name, pkg) => name === key ? { ...pkg, private: true } : pkg)
+        assert.throws(() => plan(host), /must be a publishable candidate/)
       }
     }
   }

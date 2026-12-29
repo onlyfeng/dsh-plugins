@@ -48,7 +48,7 @@ export function smokePackagesFor(version, { threeOnly, installedModules, workspa
       const expected = candidate ? threeVersions[key].candidate : threeVersions[key].legacy
       assert.equal(manifest.version, expected, `Expected ${name}@${expected}, found ${manifest.version}`)
       if (candidate) {
-        assert.equal(manifest.private, true, `${name} must be private`)
+        assert.notEqual(manifest.private, true, `${name} must be a publishable candidate`)
         assert.equal(manifest.engines?.dsh, candidateHost, `${name} must pin DSH ${candidateHost}`)
       }
     }
