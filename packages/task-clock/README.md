@@ -61,6 +61,14 @@ DSH 会记录会话的模型选择，重开时可能仍为 Persistent。插件�
 
 ### 升级和手动部署
 
+#### 0.6.4-dsh04.3（DSH 0.4 `next`）
+
+- 修复连续 Persistent 回合丢失请求前缀的问题。在同一主会话中，路由、工具和历史仍匹配时，标准模式原位回放时间提示，稳定前缀还会回放原切档和时钟声明。不会重新执行上一轮的时钟工具。
+- 每轮独立计时。迟到的失败请求不会成为下一轮的回放来源；提醒达到上限时，仍保留用于结束旧任务时限的新任务声明。
+- 从 `0.6.4-dsh04.2` 升级：结束正在运行的任务，在同一 profile 的插件版本列表刷新索引并选择 `0.6.4-dsh04.3`。包名和组件 ID 不变，无需迁移配置。若 Desktop 和 TUI 各装了一份，请分别升级。DSH 0.3 继续使用 `0.6.3`；此候选不从 npm 分发。
+
+> **English:** On matching consecutive Persistent turns, Standard replays clock reminders in place and Stable also replays the original effort change and clock declarations. Each turn gets a fresh deadline, and results arriving late from a rejected attempt cannot seed the next turn. To upgrade from `0.6.4-dsh04.2`, finish the running task and select `0.6.4-dsh04.3` in the same profile's market version list. No configuration migration is required. DSH 0.3 stays on `0.6.3`.
+
 0.6.2 按宿主为当前步骤选定的工具生成时钟提示。若会话用同名工具覆盖时钟，插件不会引导模型用该工具读时间或等待。只创建而未读取的持续模式请求不会改变本轮协议。被中间件拒绝的普通请求不会成为后续切档的基准。升级无需修改配置。
 
 0.6.3 修正了压缩会话历史时的工具归属判断。步骤到期或结束后，仅凭名称无法确认归属的工具更新会保留。使用实验性稳定前缀时，已准备的请求若遇到端点或模型能力变化，会在发送前停止。重新发起请求即可使用新线路。发送前的校验失败不会让后续重试提前切回标准协议。网关的 400 错误明确指向本次切档位置时，插件会保留原错并附加排查提示。升级无需修改配置。
