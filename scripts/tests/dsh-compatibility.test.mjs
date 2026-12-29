@@ -99,10 +99,13 @@ for (const [key, { legacy, candidate }] of Object.entries({ ...threeVersions, ..
       assert.equal(matches[0]?.version, legacy, host)
       assert.equal(matches.find(version => semver.prerelease(version.version) === null)?.version, stable, host)
     }
-    const previous = key === 'forge-gitlab' ? '0.2.0-rc.6' : candidate.replace(/-dsh04\.2$/, '-dsh04.1')
+    // Keep previous pins selectable within their original host ranges.
+    const rc1Only = key === 'forge-gitlab' ? '0.2.0-rc.6' :
+      key === 'task-clock' ? '0.6.4-dsh04.1' : candidate.replace(/-dsh04\.2$/, '-dsh04.1')
+    const supported = key === 'task-clock' ? [candidate, '0.6.4-dsh04.2'] : [candidate]
     for (const host of ['0.4.0-rc.1', '0.4.0-rc.2', '0.4.0-rc.10', '0.4.0']) {
       assert.deepEqual(entry.versions.filter(version => compatible(version, host)).map(version => version.version),
-        host === '0.4.0-rc.1' ? [candidate, previous] : [candidate], host)
+        host === '0.4.0-rc.1' ? [...supported, rc1Only] : supported, host)
     }
     for (const host of ['0.2.2-rc.5', '0.3.0', '0.3.1', '0.4.0-0', '0.4.0-alpha.3', '0.4.1-alpha.1', '0.4.1', '1.0.0']) {
       assert.equal(compatible(published, host), false, host)
