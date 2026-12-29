@@ -1,7 +1,6 @@
 {
   "name": "@onlyfeng/dsh-forge-gitlab",
   "version": "0.2.0-rc.6",
-  "private": true,
   "description": "Read GitLab merge requests and optionally reply to, resolve, or reopen discussions in the DSH change request panel",
   "type": "module",
   "license": "MIT",
