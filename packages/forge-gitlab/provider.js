@@ -3,7 +3,7 @@ import { positive, sha, filePath, validRepo, validRef, projectPath, mrPath, mrUr
 import { patchOf, fail, requireValue } from './api.js'
 import { createOverview, completeChecks } from './overview.js'
 
-const failureCodes = new Set(['not-found', 'unauthenticated', 'unavailable', 'stale', 'unsupported', 'too-large'])
+const failureCodes = new Set(['not-found', 'unauthenticated', 'unavailable', 'stale', 'unsupported', 'too-large', 'rate-limited', 'tool-missing'])
 function sameVersion(mr, head, base) {
   if (mr.sha !== head) fail('stale', 'The merge request head changed.')
   const refs = mr.diff_refs
@@ -25,7 +25,7 @@ async function read(signal, operation) {
 }
 
 const unsupportedChange = async () => ({ code: 'failed', message: 'Mark-ready and merge actions are not supported by this provider.' })
-export function createGitLabProvider({ hosts, get, getDiffStats, readReview, writeReview, changeRequestKey }) {
+export function createGitLabProvider({ hosts, get, getDiffStats, readReview, writeReview, changeRequestKey, domainServices = true }) {
   const overview = createOverview(getDiffStats)
   const allowed = new Set(hosts.map(host => host.toLowerCase()))
   const refGuard = ref => requireValue(validRef(ref, allowed))
@@ -35,7 +35,31 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
     requireValue(mr?.iid === ref.number && sha(mr.sha))
     return mr
   }
-  return {
+  async function findByHead(repository, branch, signal) {
+    signal?.throwIfAborted()
+    requireValue(validRepo(repository, allowed) && typeof branch === 'string' && branch.length && !/[\x00-\x1f\x7f]/.test(branch))
+    const path = projectPath(repository)
+    const project = await get(repository.host, path, signal)
+    requireValue(positive(project?.id) && typeof project.default_branch === 'string')
+    if (project.default_branch === branch) return []
+    const found = new Map()
+    for (let page = 1; page <= 10; page++) {
+      const query = new URLSearchParams({ scope: 'all', state: 'opened', source_branch: branch, per_page: '100', page: String(page) })
+      const rows = await get(repository.host, `${path}/merge_requests?${query}`, signal)
+      requireValue(Array.isArray(rows) && rows.length <= 100)
+      for (const mr of rows) {
+        if (domainServices) {
+          requireValue(positive(mr?.iid) && typeof mr.source_branch === 'string' && typeof mr.state === 'string'
+            && positive(mr.target_project_id) && (mr.source_project_id === null || positive(mr.source_project_id)))
+        }
+        if (mr?.source_branch === branch && mr.state === 'opened' && mr.source_project_id === project.id
+          && mr.target_project_id === project.id && positive(mr.iid)) found.set(mr.iid, { repository, number: mr.iid })
+      }
+      if (rows.length < 100) return [...found.values()]
+    }
+    fail('too-large', 'Too many merge requests to complete discovery.')
+  }
+  const provider = {
     forge: 'gitlab',
     hosts: [...allowed],
     label: 'GitLab',
@@ -50,7 +74,9 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
         requireValue(positive(user?.id))
         return { state: 'ready', message: null, signIn: null }
       })
-      return result.state ? result : { state: result.code === 'unauthenticated' ? result.code : 'unavailable', message: result.message, signIn: null }
+      if (result.state) return result
+      const state = ['unauthenticated', 'tool-missing'].includes(result.code) ? result.code : 'unavailable'
+      return { state, message: result.message, signIn: null }
     },
     async fetch(refs, signal) {
       const results = new Map()
@@ -60,25 +86,9 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
     fetchChecks(ref, signal) {
       return read(signal, () => completeChecks(ref, signal, { get, readMr, overview }))
     },
-    async findByHead(repository, branch, signal) {
-      signal?.throwIfAborted()
-      requireValue(validRepo(repository, allowed) && typeof branch === 'string' && branch.length && !/[\x00-\x1f\x7f]/.test(branch))
-      const path = projectPath(repository)
-      const project = await get(repository.host, path, signal)
-      requireValue(positive(project?.id) && typeof project.default_branch === 'string')
-      if (project.default_branch === branch) return []
-      const found = new Map()
-      for (let page = 1; page <= 10; page++) {
-        const query = new URLSearchParams({ scope: 'all', state: 'opened', source_branch: branch, per_page: '100', page: String(page) })
-        const rows = await get(repository.host, `${path}/merge_requests?${query}`, signal)
-        requireValue(Array.isArray(rows) && rows.length <= 100)
-        for (const mr of rows) {
-          if (mr?.source_branch === branch && mr.state === 'opened' && mr.source_project_id === project.id
-            && mr.target_project_id === project.id && positive(mr.iid)) found.set(mr.iid, { repository, number: mr.iid })
-        }
-        if (rows.length < 100) return [...found.values()]
-      }
-      fail('too-large', 'Too many merge requests to complete discovery.')
+    findByHead(repository, branch, signal) {
+      const lookup = () => findByHead(repository, branch, signal)
+      return domainServices ? read(signal, lookup) : lookup()
     },
     markReady: unsupportedChange,
     merge: unsupportedChange,
@@ -126,4 +136,16 @@ export function createGitLabProvider({ hosts, get, getDiffStats, readReview, wri
       return read(signal, () => { refGuard(ref); requireValue(sha(head)); return readReview(ref, head, signal) })
     } }),
   }
+  // DSH 0.4 dispatches by domain; 0.3 calls the same functions directly.
+  const { fetch, fetchChecks, markReady, merge, diff, fileText, fileUrl } = provider
+  provider.status = { snapshotBatchSize: 1, fetch, fetchChecks }
+  provider.actions = { markReady, merge }
+  provider.code = { diff, fileText, fileUrl }
+  if (readReview || writeReview) {
+    provider.review = {
+      ...(readReview && { read: provider.readReview }),
+      ...(writeReview && { write: provider.writeReview }),
+    }
+  }
+  return provider
 }

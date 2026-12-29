@@ -1,5 +1,6 @@
 // Run in Desktop's Electron Node runtime. A loopback GitLab fixture receives every mutation.
 import assert from 'node:assert/strict'
+import { forgeOperations } from './fixtures/forge-operations.mjs'
 import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -70,24 +71,25 @@ try {
   const reply = { kind: 'reply', pending: false, thread: id, headSha: head, body: 'Checked the example.\nThanks.' }
   const signal = AbortSignal.timeout(60000)
   await ctx.plugin(ForgeService)
+  const forge = forgeOperations(ctx.forge)
   const reader = ctx.plugin(plugin, { hosts: [host] }); await reader
-  assert.equal((await ctx.forge.writeReview(ref, reply, signal)).code, 'unsupported')
+  assert.equal((await forge.writeReview(ref, reply, signal)).code, 'unsupported')
   assert.deepEqual(writes, []); await reader.dispose()
   const writer = ctx.plugin(plugin, { hosts: [host], discussionWriteHosts: [host] }); await writer
-  const review = await ctx.forge.readReview(ref, head, signal)
+  const review = await forge.readReview(ref, head, signal)
   if (!review.threads) throw new Error(`Fixture review failed: ${review.code} (${review.message})`)
   assert.equal(review.threads[0]?.viewerCanReply, true, 'panel thread should allow replies')
   assert.equal(review.threads[0].viewerCanResolve, true)
   assert.equal(review.viewerCanReview, false)
-  assert.equal((await ctx.forge.writeReview(ref, { ...reply, headSha: '9'.repeat(40) }, signal)).code, 'stale')
-  assert.deepEqual(await ctx.forge.writeReview(ref, reply, signal), { ok: true })
+  assert.equal((await forge.writeReview(ref, { ...reply, headSha: '9'.repeat(40) }, signal)).code, 'stale')
+  assert.deepEqual(await forge.writeReview(ref, reply, signal), { ok: true })
   for (const resolved of [true, false]) {
-    assert.deepEqual(await ctx.forge.writeReview(ref, { kind: 'resolve', headSha: head, thread: id, resolved }, signal), { ok: true })
+    assert.deepEqual(await forge.writeReview(ref, { kind: 'resolve', headSha: head, thread: id, resolved }, signal), { ok: true })
   }
   assert.deepEqual(writes, ['reply', 'resolve', 'reopen'])
-  assert.equal((await ctx.forge.readReview(ref, head, signal)).threads[0].comments.at(-1).body, reply.body)
+  assert.equal((await forge.readReview(ref, head, signal)).threads[0].comments.at(-1).body, reply.body)
   failNextReply = true
-  assert.equal((await ctx.forge.writeReview(ref, reply, signal)).code, 'unknown')
+  assert.equal((await forge.writeReview(ref, reply, signal)).code, 'unknown')
   assert.deepEqual(writes, ['reply', 'resolve', 'reopen', 'reply'], 'each operation must issue exactly one HTTP mutation')
   await writer.dispose()
   console.log('Desktop + glab loopback: opt-in, permissions, reply, resolve, reopen, reread, stale and one HTTP attempt on 503 passed')

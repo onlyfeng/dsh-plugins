@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createWriteReview, validateThreadWrite } from '../thread-action.js'
+import { createGitLabProvider } from '../provider.js'
 
 const host = 'forge.example.test'
 const repository = { forge: 'gitlab', host, owner: 'group/sub', name: 'widget' }
@@ -30,6 +31,20 @@ function setup({ before = mr, after = mr, row = discussion, grants = { reply: tr
   }, mutate: async (target, action, s) => { assert.deepEqual(target, ref); calls.push('mutation'); return send(action, s) } })
   return { write, calls }
 }
+
+test('0.4 review.write preserves the narrower write allowlist and thread-only policy', async () => {
+  const { write, calls } = setup()
+  const other = 'read-only.example.test'
+  const p = createGitLabProvider({ hosts: [host, other], get: assert.fail, writeReview: write })
+  const readOnly = { ...ref, repository: { ...repository, host: other } }
+  assert.equal((await p.review.write(readOnly, reply, signal)).code, 'failed')
+  for (const action of [{ ...reply, pending: true }, { ...reply, kind: 'edit-comment' }, { ...reply, kind: 'add-pending' }]) {
+    assert.equal((await p.review.write(ref, action, signal)).code, 'unsupported')
+  }
+  assert.deepEqual(calls, [])
+  assert.deepEqual(await p.review.write(ref, reply, signal), { ok: true })
+  assert.equal(calls.filter(call => call === 'mutation').length, 1)
+})
 
 test('submits the exact immediate reply once, following a final head check', async () => {
   const { write, calls } = setup({ send: async (action, s) => { assert.deepEqual(action, reply); assert.equal(s, signal); return ack } })
