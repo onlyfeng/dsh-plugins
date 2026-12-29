@@ -45,5 +45,9 @@ export function apply(ctx, config) {
   }
   const readReview = createReadReview({ get, maxThreads: config.maxThreads, permissions })
   // ForgeService.register owns cancellation, cleanup and in-flight reads on the calling fiber.
-  ctx.forge.register(createGitLabProvider({ hosts, get, getDiffStats, changeRequestKey, readReview, writeReview }))
+  ctx.forge.register(createGitLabProvider({
+    hosts, get, getDiffStats, changeRequestKey, readReview, writeReview,
+    // Do not read forge:status here: the provider only injects the registry.
+    domainServices: typeof ctx.forge.watch !== 'function',
+  }))
 }

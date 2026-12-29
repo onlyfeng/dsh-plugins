@@ -12,7 +12,7 @@ import semver from 'semver'
 import { profileSandbox, smokePackagesFor } from './profile-sandbox.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { three: { type: 'boolean' } } })
+const { positionals, values } = parseArgs({ allowPositionals: true, options: { three: { type: 'boolean' }, all: { type: 'boolean' } } })
 const install = positionals[0] ?? process.env.DSH_INSTALL_DIR
 if (!install) throw new Error('Pass the directory of the installed npm @deepseek-ai/dsh package.')
 const cli = resolve(install, 'lib/bin.js')
@@ -20,7 +20,7 @@ const require = createRequire(cli)
 const { name, version } = require('../package.json')
 assert.equal(name, '@deepseek-ai/dsh')
 const { three, enabled, plugins } = smokePackagesFor(version, {
-  threeOnly: values.three,
+  threeOnly: values.three, all: values.all,
   installedModules: positionals[1] && resolve(positionals[1]),
   workspacePackages: join(root, 'packages'),
 })
@@ -50,7 +50,11 @@ async function verify({ home, profile, link }, builtin, gateway) {
   const patch = [
     ...(three ? [{ id: 'session-title-llm', disabled: true }] : [
       ...(!builtin && hasBuiltin ? [{ id: 'forge-gitlab', disabled: true }] : []),
-      { id: 'forge-gitlab-reader', config: { hosts: ['forge.example.test'] } },
+      { id: 'forge-gitlab-reader', config: {
+        hosts: ['forge.example.test'],
+        // Background polling of a bound fixture must never invoke an installed glab.
+        ...(values.all && { glabCommand: join(home, 'no-glab') }),
+      } },
       { id: 'ocr-team', config: { projects: [{
         projectKey: 'sample', instanceId: 'test', checkoutRoot: cwd, reportsRoot: join(home, 'reports'),
         gitlab: { host: 'forge.example.test', projectId: 7, projectPath: 'demo/project' },
@@ -70,7 +74,7 @@ async function verify({ home, profile, link }, builtin, gateway) {
       baseURL: 'https://images.example.test', apiKeyEnv: 'IMAGE_FIXTURE_KEY', defaultModel: 'example',
     } }] : []),
     { insert: [{ id: 'verify-plugins', name: './probe.mjs',
-      config: { builtin, enabled, webOnlyChat, filteredClockPrompt, ptcClock } }] },
+      config: { builtin, enabled, webOnlyChat, filteredClockPrompt, ptcClock, checkCandidates: values.all } }] },
   ]
   writeFileSync(join(profile, 'package.json'), JSON.stringify(manifest))
   writeFileSync(join(profile, 'cordis.yml'), '[]\n')
@@ -83,6 +87,7 @@ async function verify({ home, profile, link }, builtin, gateway) {
     HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home, TMPDIR: home,
     DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1', DSH_TELEMETRY_MODE: 'DISABLED', GLAB_CONFIG_DIR: join(home, 'glab'),
   })
+  if (values.all) env.IMAGE_FIXTURE_KEY = 'fixture'
   if (three) Object.assign(env, {
     DSH_SEARCH_FIXTURE_URL: `http://127.0.0.1:${gateway.address().port}/v1`,
     DSH_SEARCH_FIXTURE_KEY: 'fixture', DSH_WEB_SEARCH_PROVIDER: 'gateway-responses',

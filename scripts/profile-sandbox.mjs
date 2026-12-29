@@ -11,9 +11,21 @@ export const threeVersions = {
   'task-clock': { legacy: '0.6.3', candidate: '0.6.4-dsh04.1' },
 }
 
+export const remainingVersions = {
+  'forge-gitlab': { legacy: '0.2.0-rc.5', candidate: '0.2.0-rc.6' },
+  'forge-gitlab-project': { legacy: '0.1.4', candidate: '0.1.5-dsh04.1' },
+  'ocr-team': { legacy: '0.1.4', candidate: '0.1.5-dsh04.1' },
+  'team-coop': { legacy: '0.1.4', candidate: '0.1.5-dsh04.1' },
+  'image-generate': { legacy: '0.1.1', candidate: '0.1.2-dsh04.1' },
+}
+
 // Keep expected coverage independent of the manifests being tested. A bad
 // range must fail verification on a supported host instead of hiding a test.
-export function profilePluginsFor(version, threeOnly = false) {
+export function profilePluginsFor(version, threeOnly = false, all = false) {
+  if (all) {
+    if (threeOnly || version !== candidateHost) throw new Error('Use --all only for DSH 0.4.0-rc.1 without --three')
+    return { three: false, required: [...Object.keys(remainingVersions), ...Object.keys(threeVersions)], optional: [] }
+  }
   const matches = range => semver.satisfies(version, range, { includePrerelease: true })
   if (version === candidateHost || (threeOnly && matches('>=0.3.0-rc.2 <=0.3.0'))) {
     return { three: true, required: Object.keys(threeVersions), optional: [] }
@@ -32,8 +44,8 @@ export function profilePluginsFor(version, threeOnly = false) {
 
 // Validate all packages before starting a profile or gateway. Required packages
 // must not disappear from coverage because an install directory is incomplete.
-export function smokePackagesFor(version, { threeOnly, installedModules, workspacePackages }) {
-  const { three, required, optional } = profilePluginsFor(version, threeOnly)
+export function smokePackagesFor(version, { threeOnly, all, installedModules, workspacePackages }) {
+  const { three, required, optional } = profilePluginsFor(version, threeOnly, all)
   const candidate = version === candidateHost
   if (!candidate && !installedModules) throw new Error(`Pass the installed legacy node_modules for DSH ${version}`)
   const location = key => installedModules ? join(installedModules, '@onlyfeng', `dsh-${key}`) : join(workspacePackages, key)
@@ -44,11 +56,14 @@ export function smokePackagesFor(version, { threeOnly, installedModules, workspa
     assert.ok(existsSync(manifestPath(key)), `Missing required smoke package ${name}`)
     const manifest = JSON.parse(readFileSync(manifestPath(key), 'utf8'))
     assert.equal(manifest.name, name, `Incorrect package name in ${key}`)
-    if (three) {
-      const expected = candidate ? threeVersions[key].candidate : threeVersions[key].legacy
+    if (three || candidate) {
+      const versions = threeVersions[key] ?? remainingVersions[key]
+      const expected = candidate ? versions.candidate : versions.legacy
       assert.equal(manifest.version, expected, `Expected ${name}@${expected}, found ${manifest.version}`)
       if (candidate) {
-        assert.notEqual(manifest.private, true, `${name} must be a publishable candidate`)
+        if (remainingVersions[key]) assert.equal(manifest.private, true, `${name} must remain private`)
+        else assert.notEqual(manifest.private, true, `${name} must be a publishable candidate`)
+        if (key === 'image-generate') assert.equal(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], candidateHost)
         assert.equal(manifest.engines?.dsh, candidateHost, `${name} must pin DSH ${candidateHost}`)
       }
     }

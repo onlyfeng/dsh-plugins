@@ -3,8 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import semver from 'semver'
-import { profilePluginsFor, profileSandbox, smokePackagesFor, threeVersions } from '../profile-sandbox.mjs'
+import { profilePluginsFor, profileSandbox, remainingVersions, smokePackagesFor, threeVersions } from '../profile-sandbox.mjs'
 
 test('profile cleanup detaches package junctions even after partial setup', t => {
   const source = mkdtempSync(join(tmpdir(), 'dsh-fixture-'))
@@ -43,6 +44,30 @@ test('legacy smoke keeps all required plugins and the session header after 0.3.0
     assert.deepEqual(profilePluginsFor(version), { three: false, required: original, optional: ['session-header'] }, version)
   }
 })
+
+test('the full 0.4 profile requires all eight packages without changing the focused default', () => {
+  const host = '0.4.0-rc.1'
+  const plan = profilePluginsFor(host, false, true)
+  assert.deepEqual(plan, { three: false, required: [...Object.keys(remainingVersions), ...Object.keys(threeVersions)], optional: [] })
+  assert.throws(() => profilePluginsFor(host, true, true), /Use --all only/)
+  for (const other of ['0.3.0-rc.3', '0.4.0-rc.2', '0.4.0']) {
+    assert.throws(() => profilePluginsFor(other, false, true), /Use --all only/)
+  }
+  const workspacePackages = new URL('../../packages/', import.meta.url)
+  const { plugins } = smokePackagesFor(host, { all: true, workspacePackages: fileURLToPath(workspacePackages) })
+  assert.deepEqual(plugins.map(p => p.key), plan.required)
+})
+
+for (const [key, { candidate }] of Object.entries(remainingVersions)) {
+  test(`${key} stays off the market until the 0.4.0-rc.1 candidate is reviewed`, () => {
+    const plugin = manifest(key)
+    assert.equal(plugin.version, candidate)
+    assert.equal(plugin.private, true)
+    assert.equal(plugin.engines.dsh, '0.4.0-rc.1')
+    assert.ok(!releases.some(pin => pin.name === plugin.name && pin.version === candidate))
+    assert.ok(!listing(key).versions.some(entry => entry.version === candidate))
+  })
+}
 
 test('the focused profile requires all three plugins, never the legacy Forge bundle', () => {
   const expected = { three: true, required: ['web-search-gateway', 'session-header', 'task-clock'], optional: [] }
@@ -124,8 +149,8 @@ test('focused smoke admits only complete installs from the matching host lane', 
 // DSH includes prereleases in comparisons, even when the upper bound is stable.
 for (const key of [...original, ...optional]) {
   test(`${key} keeps its legacy support and a bounded DSH 0.3 range`, () => {
-    const legacy = threeVersions[key]?.legacy
-    const plugin = legacy ? listing(key).versions.find(entry => entry.version === legacy) : manifest(key)
+    const legacy = (threeVersions[key] ?? remainingVersions[key]).legacy
+    const plugin = listing(key).versions.find(entry => entry.version === legacy)
     assert.ok(plugin, `Missing legacy release for ${key}`)
     const allows = version => semver.satisfies(version, plugin.engines.dsh, { includePrerelease: true })
     assert.equal(allows('0.2.2-rc.3'), ['forge-gitlab', 'web-search-gateway'].includes(key))
@@ -148,6 +173,7 @@ for (const key of [...original, ...optional]) {
 test('image generation accepts the same DSH and npm tools peer versions', () => {
   const plugin = manifest('image-generate')
   const tools = plugin.peerDependencies['@deepseek-ai/dsh-tools']
+  assert.equal(tools, '0.4.0-rc.1')
   for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.10', '0.3.0',
     '0.3.1-0', '0.3.1-rc.1', '0.3.1', '0.4.0-rc.1', '0.4.0']) {
     assert.equal(semver.satisfies(version, tools),

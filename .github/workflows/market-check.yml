@@ -86,6 +86,8 @@ jobs:
           grep -F 'verified 8 plugins: built-in GitLab provider' "$smoke/legacy.log"
           node scripts/verify-dsh-profile.mjs "$old" "$modules" --three
           node scripts/verify-dsh-profile.mjs "$candidate"
+          node scripts/verify-dsh-profile.mjs "$candidate" --all
+          DSH_INSTALL_DIR="$candidate" node scripts/verify-forge-gitlab.mjs
 
       - name: Syntax-check every plugin entry point
         run: |

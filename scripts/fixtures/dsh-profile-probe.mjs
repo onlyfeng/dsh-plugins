@@ -2,6 +2,8 @@
 // host services with synthetic review receipts and GitLab responses.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { readFile, readdir } from 'node:fs/promises'
+import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { createImportCommand } from './node_modules/@onlyfeng/dsh-ocr-team/host.js'
 import { createProjectCommand } from './node_modules/@onlyfeng/dsh-forge-gitlab-project/host.js'
@@ -52,20 +54,57 @@ async function importTwice(ctx, agent, signal) {
   assert.equal(ctx.agentTeams.listTasks(agent).length, 1)
 }
 
-async function listProject(ctx, agent, signal) {
+async function listProject(ctx, agent, signal, builtin, track) {
+  const hostname = builtin ? 'gitlab.com' : 'forge.example.test'
   const command = createProjectCommand(ctx, () => async (host, path) => {
-    assert.equal(host, 'forge.example.test')
+    assert.equal(host, hostname)
     if (path === 'projects/demo%2Fproject') return { id: 7, path_with_namespace: 'demo/project' }
+    if (path === 'projects/demo%2Fproject/merge_requests/7') return { iid: 7, state: 'opened', target_project_id: 7 }
     assert.ok(path.startsWith('projects/demo%2Fproject/merge_requests?'))
     return [{ iid: 7, title: 'sample', state: 'opened', target_project_id: 7 }]
   })
-  const rawInput = 'list 1 project https://forge.example.test/demo/project'
+  const rawInput = 'list 1 project https://' + hostname + '/demo/project'
   const result = await command.handler({ agent, rawInput, signal })
   assert.equal(result.kind, 'success', result.text)
-  assert.equal(JSON.parse(result.text).items[0].iid, 7)
+  const { items, scope } = JSON.parse(result.text)
+  assert.equal(items[0].iid, 7)
+  if (!track) return
+  const bind = () => command.handler({ agent, rawInput: 'track ' + scope + ' 7', signal })
+  const bound = await bind()
+  assert.equal(bound.kind, 'success', bound.text)
+  assert.deepEqual(JSON.parse(bound.text), { bound: true, alreadyBound: false, webUrl: items[0].webUrl })
+  const again = await bind()
+  assert.equal(again.kind, 'success', again.text)
+  assert.equal(JSON.parse(again.text).alreadyBound, true)
 }
 
-async function checkPreset(ctx, agent, preset, builtin, signal) {
+async function checkImage(ctx, agent, signal) {
+  const modelSelection = { provider: 'fixture', model: 'example' }
+  const toolSet = await ctx.tools.resolve?.({ agent, signal, modelSelection })
+  const original = globalThis.fetch
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/u9sAAAAASUVORK5CYII=', 'base64')
+  let calls = 0
+  globalThis.fetch = async (url, init) => {
+    calls++
+    assert.equal(String(url), 'https://images.example.test/v1/images/generations')
+    assert.equal(init.headers.authorization, 'Bearer fixture')
+    assert.equal(JSON.parse(init.body).prompt, 'synthetic image')
+    return Response.json({ data: [{ b64_json: png.toString('base64') }] })
+  }
+  try {
+    const request = [{ type: 'tool-call', id: randomUUID(), name: 'image_generate', arguments: JSON.stringify({ prompt: 'synthetic image' }) }]
+    const batch = await ctx.tools.execute({ agent, toolSet, signal, calls: request })
+    assert.equal(batch.results[0].result.isError, false, JSON.stringify(batch.results[0].result))
+    const dir = join(process.cwd(), 'generated-images')
+    const files = await readdir(dir)
+    assert.equal(files.length, 1)
+    assert.match(files[0], /\.png$/)
+    assert.deepEqual(await readFile(join(dir, files[0])), png)
+    assert.equal(calls, 1)
+  } finally { globalThis.fetch = original }
+}
+
+async function checkPreset(ctx, agent, preset, builtin, signal, checkCandidates) {
   assert.equal(ctx.agentPresets.composedPreset(agent.ctx), preset)
   const modelSelection = { provider: 'fixture', model: 'example' }
   const toolSet = await ctx.tools.resolve?.({ agent, signal, modelSelection })
@@ -87,7 +126,7 @@ async function checkPreset(ctx, agent, preset, builtin, signal) {
       if (line === '/team-hosts') assert.equal(JSON.parse(result.text).hosts[0].registered, true)
     }
     await importTwice(ctx, agent, signal)
-    if (!builtin) await listProject(ctx, agent, signal)
+    if (!builtin || checkCandidates) await listProject(ctx, agent, signal, builtin, checkCandidates && !builtin)
     const staffing = ctx.tools.get('team_staffing', agent, toolSet)
     const report = await staffing.execute({ action: 'plan' }, { agent, signal })
     assert.equal(JSON.parse(report).board.ready, 1)
@@ -164,7 +203,7 @@ async function checkClock(ctx, agent, preset, signal, filteredClockPrompt) {
   }
 }
 
-async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPrompt, ptcClock }) {
+async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPrompt, ptcClock, checkCandidates }) {
   if (enabled.includes('session-header')) {
     const request = { provider: 'fixture', baseURL: 'https://models.example.test/api', sessionId: 'example' }
     const headers = new Headers()
@@ -201,9 +240,12 @@ async function verify(ctx, { builtin, enabled = [], webOnlyChat, filteredClockPr
         }
         continue
       }
-      await checkPreset(ctx, handle.agent, preset, builtin, signal)
+      await checkPreset(ctx, handle.agent, preset, builtin, signal, checkCandidates)
       if (preset === 'standard') {
-        if (enabled.includes('image-generate')) assert.ok(ctx.tools.get('image_generate', handle.agent))
+        if (enabled.includes('image-generate')) {
+          assert.ok(ctx.tools.get('image_generate', handle.agent))
+          if (checkCandidates) await checkImage(ctx, handle.agent, signal)
+        }
       }
     } finally {
       await handle.dispose()
