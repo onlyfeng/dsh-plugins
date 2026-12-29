@@ -403,9 +403,23 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.2.4"
+        "latest": "0.2.4",
+        "next": "0.2.5-dsh04.1"
       },
       "versions": [
+        {
+          "version": "0.2.5-dsh04.1",
+          "publishTimestamp": 1798519785,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "6f4f6528c2ffcdd6731e4676d7ece948cf7d3e96",
+            "path": "packages/web-search-gateway"
+          },
+          "engines": {
+            "dsh": "0.4.0-rc.1"
+          }
+        },
         {
           "version": "0.2.4",
           "publishTimestamp": 1797427788,
@@ -483,9 +497,23 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.1.1"
+        "latest": "0.1.1",
+        "next": "0.1.2-dsh04.1"
       },
       "versions": [
+        {
+          "version": "0.1.2-dsh04.1",
+          "publishTimestamp": 1798519785,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "6f4f6528c2ffcdd6731e4676d7ece948cf7d3e96",
+            "path": "packages/session-header"
+          },
+          "engines": {
+            "dsh": "0.4.0-rc.1"
+          }
+        },
         {
           "version": "0.1.1",
           "publishTimestamp": 1797427788,
@@ -544,9 +572,23 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.6.3"
+        "latest": "0.6.3",
+        "next": "0.6.4-dsh04.1"
       },
       "versions": [
+        {
+          "version": "0.6.4-dsh04.1",
+          "publishTimestamp": 1798519785,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/onlyfeng/dsh-plugins",
+            "commit": "6f4f6528c2ffcdd6731e4676d7ece948cf7d3e96",
+            "path": "packages/task-clock"
+          },
+          "engines": {
+            "dsh": "0.4.0-rc.1"
+          }
+        },
         {
           "version": "0.6.3",
           "publishTimestamp": 1798048215,
