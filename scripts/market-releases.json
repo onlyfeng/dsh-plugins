@@ -67,7 +67,7 @@
       },
       "dist-tags": {
         "latest": "0.6.3",
-        "next": "0.6.4-dsh04.2"
+        "next": "0.6.4-dsh04.3"
       }
     },
     "@onlyfeng/dsh-image-generate": {
@@ -447,6 +447,12 @@
       "version": "0.1.2-dsh04.2",
       "path": "packages/image-generate",
       "commit": "6ca399ec8d27edb6c84780ad68c6c9d7ec203da6"
+    },
+    {
+      "name": "@onlyfeng/dsh-task-clock",
+      "version": "0.6.4-dsh04.3",
+      "path": "packages/task-clock",
+      "commit": "594b48a6d9de5f25642c28a70c17214cf9e1f6ff"
     }
   ]
 }

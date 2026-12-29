@@ -9,7 +9,7 @@ const isCandidateHost = version => semver.satisfies(version, candidateRange, { i
 export const threeVersions = {
   'web-search-gateway': { legacy: '0.2.4', candidate: '0.2.5-dsh04.2' },
   'session-header': { legacy: '0.1.1', candidate: '0.1.2-dsh04.2' },
-  'task-clock': { legacy: '0.6.3', candidate: '0.6.4-dsh04.2' },
+  'task-clock': { legacy: '0.6.3', candidate: '0.6.4-dsh04.3' },
 }
 
 export const remainingVersions = {
