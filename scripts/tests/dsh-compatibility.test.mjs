@@ -102,7 +102,7 @@ for (const [key, { legacy, candidate }] of Object.entries({ ...threeVersions, ..
     // Keep previous pins selectable within their original host ranges.
     const rc1Only = key === 'forge-gitlab' ? '0.2.0-rc.6' :
       key === 'task-clock' ? '0.6.4-dsh04.1' : candidate.replace(/-dsh04\.2$/, '-dsh04.1')
-    const supported = key === 'task-clock' ? [candidate, '0.6.4-dsh04.2'] : [candidate]
+    const supported = key === 'task-clock' ? [candidate, '0.6.4-dsh04.3', '0.6.4-dsh04.2'] : [candidate]
     for (const host of ['0.4.0-rc.1', '0.4.0-rc.2', '0.4.0-rc.10', '0.4.0']) {
       assert.deepEqual(entry.versions.filter(version => compatible(version, host)).map(version => version.version),
         host === '0.4.0-rc.1' ? [...supported, rc1Only] : supported, host)
