@@ -130,28 +130,40 @@ function toggleCommand(config, runtime, previous, llm) {
 
 function instructions(request, [read, sleep], clocks) {
   return [
-    'Respect the user’s scope, corrections, shorter limits and stops. Inspect relevant context. Take authorized next steps directly. Respect required approvals and avoid inventing new ones.',
-    'Before ending substantial work, consider what “keep going” would mean. Complete any remaining step that materially advances or verifies the goal. Finish early when done.',
-    'Across waits and compaction, keep the goal, verified progress, stopping condition and next check in context. Share material findings and limitations. When blocked or nearing a fixed limit, report verified progress, the blocker and remaining work.',
-    'The local 24-hour deadline renews on the next step after 12 hours, subject to any fixed limit.',
-    clocks.includes(read) && declared(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline.',
-    clocks.includes(sleep) && declared(request, sleep.name) && 'Prefer completion signals. Use ' + sleep.name + ' only for necessary waits. Space checks according to expected progress and back off for slow jobs. New input wakes it. Check the result on wake.',
-    declared(request, 'ask_user_question') && 'When an unresolved decision belongs to the user, use ask_user_question, including at the end of a turn. Follow the dedicated plan approval flow when applicable.',
+    '<persistent_mode>',
+    'Stay responsible for the user’s active goals through execution and verification. Inspect relevant context and take authorized next steps without waiting for another prompt. Respect scope, approvals, corrections, shorter limits and stops.',
+    'For a concrete outcome, check the result against the acceptance criteria. For open-ended work, challenge the first workable answer, look for weaknesses and test promising alternatives. If an approach stalls, try another within scope.',
+    'Track work you start until it succeeds, fails or reaches the requested stopping condition. An unchanged status is not completion. Monitor in this turn, not through a new scheduled task.',
+    'Handle follow-up questions promptly without losing unfinished requests. Resume them unless the user redirects, pauses or cancels them. After a wait or compaction, recheck the goal, verified progress, stopping condition and next check.',
+    'Share meaningful milestones and blockers as they arise. When blocked or approaching a fixed limit, report verified progress, the blocker and remaining work.',
+    clocks.includes(read) && declared(request, read.name) && 'Use ' + read.name + ' for UTC and the current deadline after long work or waits.',
+    clocks.includes(sleep) && declared(request, sleep.name) && 'Use ' + sleep.name + ' only while waiting for an external event with no useful work left in parallel. Prefer completion signals. Identify the next check before waiting, back off for slow jobs and inspect the result on wake. New input interrupts the wait.',
+    declared(request, 'ask_user_question') && 'Use ask_user_question for a decision only the user can make. Follow the dedicated plan approval flow when applicable.',
+    '</persistent_mode>',
   ].filter(Boolean).join('\n')
 }
 
-const tick = time => '<current_time_reminder>It is ' + time.time + '.</current_time_reminder>'
+// Only the model-facing display is truncated to seconds. Tool results, replay
+// identity, recovery and admission checks retain the exact millisecond values.
+const utc = (iso, exact = false) => (exact ? iso.slice(0, -1) : iso.slice(0, -5)).replace('T', ' ') + ' UTC'
+const tick = time => '<current_time_reminder>It is ' + utc(time.time) + '.</current_time_reminder>'
 
-function reminder(time, renewed, guidance, newTurn) {
+function budget(time, renewed, newTurn) {
+  // A short user-set limit needs its exact instant; a 24-hour rolling budget
+  // uses Codex's second-resolution UTC wording.
+  const exact = time.expiresAt !== undefined
   return [
-    !renewed && '<persistent_mode>',
-    guidance,
-    'The task deadline is ' + time.deadline + (renewed ? '. This replaces the previous task deadline.' : '.'),
+    '<developer_instructions>',
+    'Use the available time for a thorough result. Before finishing, ask what you would do if the user said “keep going”. Take the most useful remaining step, check its outcome and reassess. Continue while another in-scope step could meaningfully improve or verify the result. Do not pad the task with idle waits or unrelated changes.',
+    time.expiresAt === undefined
+      ? 'The 24-hour budget refreshes at the first step after 12 hours. Do not rush to meet a rolling deadline.'
+      : 'The rolling budget can refresh after 12 hours, but never beyond the fixed limit. Leave time to report unfinished work.',
+    '</developer_instructions>',
+    '',
+    'The task deadline is ' + utc(time.deadline, exact) + (renewed ? '. This replaces the previous task deadline.' : '.'),
     newTurn && 'This is a new task. Any fixed limit from the previous task no longer applies.',
-    time.expiresAt !== undefined && 'Fixed limit: ' + new Date(time.expiresAt).toISOString() + '. It cannot renew. Leave time to report progress and any unfinished work.',
-    !renewed && '</persistent_mode>',
-    tick(time),
-  ].filter(Boolean).join('\n')
+    time.expiresAt !== undefined && 'Fixed limit: ' + utc(new Date(time.expiresAt).toISOString(), true) + '. It cannot renew.',
+  ].filter(line => line !== false).join('\n')
 }
 
 // A turn's submissions are evidence even if their response arrives too late
@@ -480,8 +492,10 @@ export function applyAstra(ctx, config) {
         validBaseline: value => value === undefined || (efforts.fixed?.includes(value) &&
           runtime.choices(request)?.fixed?.includes(value)),
         anchor: stable && !retained ? switchPosition(request.messages, userPosition, tools) : undefined,
-        content: (renewed, first, newTurn) => first === false && !renewed
-          ? tick(step.time) : reminder(step.time, renewed, stable && first ? guidance : undefined, newTurn),
+        tick: tick(step.time),
+        budget: (renewed, newTurn) => budget(step.time, renewed, newTurn),
+        // Keep the ordinary system prefix unchanged on Stable routes.
+        guidance: stable ? guidance : undefined,
       })
       const previousWire = projected.state.configurationUpdate
         ? retained?.wire ?? (projected.replayed ? carried.wire : undefined)
@@ -534,7 +548,7 @@ export function applyAstra(ctx, config) {
       const projection = Object.freeze({
         configurationUpdate: true,
         baseline: projected.state.baseline,
-        reminders: Object.freeze(projected.state.entries.map(entry => entry.content)),
+        reminders: Object.freeze(projected.reminders),
         clockNames: Object.freeze(clocks.map(tool => tool.name)),
         tools: Object.freeze(clocks.filter(tool => request.tools?.some(item => item.name === tool.name && !item.deferLoading))
           .map(tool => tool.name)),

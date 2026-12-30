@@ -92,7 +92,7 @@ function checkContinuation(first, next, replay) {
   assert.ok(next.input.indexOf(outputs[0]) > next.input.indexOf(calls[0]))
 }
 
-export function verifyPrefixTrial(cases, { label, arms, seed, native }, replayStandard) {
+export function verifyPrefixTrial(cases, { label, arms, seed, native }, replayStandard, splitBudget) {
   const seeds = seed ? cases(label + ' seed', 3) : []
   const warm = cases(label + ' warm', 3)
   const captures = cases(label + ' compare', 5)
@@ -159,23 +159,45 @@ export function verifyPrefixTrial(cases, { label, arms, seed, native }, replaySt
     assert.deepEqual(declared.filter(isClock).map(tool => tool.name), clocks)
     assert.deepEqual(declared.filter(tool => !isClock(tool)), [...ordinary.tools ?? [], ...initialTools])
   }
-  const reminder = stable.input.slice(at + 3).find(item => item.role === 'developer' &&
-    typeof item.content === 'string' && item.content.startsWith('<persistent_mode>'))
-  const guidance = /^<persistent_mode>\n([\s\S]+?)\nThe task deadline is /.exec(reminder?.content)?.[1]
-  assert.match(guidance, /Use clock_curr_time/)
-  // Standard strips the historical effort declarations on this route and
-  // adds guidance to the first developer message, after any initial tools.
-  const expected = ordinary.input.slice(baseline.length, at + 1).filter(item => !updateItem(item))
-  assert.equal(expected[0].role, 'developer')
-  expected[0] = { ...expected[0], content: guidance + '\n\n' + expected[0].content }
-  checkHistory(expected, standard.input.slice(standardOffset))
+  if (splitBudget) {
+    const notice = stable.input[at]
+    assert.equal(notice.role, 'developer')
+    assert.match(notice.content, /^<persistent_mode>[\s\S]+<developer_instructions>/)
+    const guidance = notice.content.split('\n\n<developer_instructions>')[0]
+    const budget = notice.content.slice(guidance.length + 2)
+    assert.match(budget, /^<developer_instructions>/)
+    assert.match(guidance, /Use clock_curr_time/)
+    // Standard strips the historical effort declarations on this route and
+    // adds guidance to the first developer message, after any initial tools.
+    // Both modes put this turn's budget before the initiating user message.
+    const expected = ordinary.input.slice(baseline.length, at).filter(item => !updateItem(item))
+    assert.equal(expected[0].role, 'developer')
+    expected[0] = { ...expected[0], content: guidance + '\n\n' + expected[0].content }
+    expected.push({ role: 'developer', content: budget }, ordinary.input[at])
+    // The arms are separate sessions started at different instants. Compare the
+    // new pre-user budget structurally, not its wall-clock timestamp.
+    const normalize = items => JSON.parse(JSON.stringify(items)
+      .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{3})?(?:Z| UTC)/g, '<time>'))
+    checkHistory(normalize(expected), normalize(standard.input.slice(standardOffset)))
+  } else {
+    const reminder = stable.input.slice(at + 3).find(item => item.role === 'developer' &&
+      typeof item.content === 'string' && item.content.startsWith('<persistent_mode>'))
+    const guidance = /^<persistent_mode>\n([\s\S]+?)\nThe task deadline is /.exec(reminder?.content)?.[1]
+    assert.match(guidance, /Use clock_curr_time/)
+    // Standard strips the historical effort declarations on this route and
+    // adds guidance to the first developer message, after any initial tools.
+    const expected = ordinary.input.slice(baseline.length, at + 1).filter(item => !updateItem(item))
+    assert.equal(expected[0].role, 'developer')
+    expected[0] = { ...expected[0], content: guidance + '\n\n' + expected[0].content }
+    checkHistory(expected, standard.input.slice(standardOffset))
+  }
   assert.deepEqual(fields(stable), fields(ordinary))
   checkHistory(previous, stable.input)
   for (const body of [stable, next.stable]) {
     assert.equal(body.input.slice(at).filter(updateItem).length, 1)
     assert.equal(body.input.slice(at).filter(toolItem).length, 1)
   }
-  const [update, added, user] = stable.input.slice(at)
+  const [update, added, user] = stable.input.slice(at + Number(splitBudget))
   assert.equal(update.type, 'configuration_update')
   assert.equal(update.reasoning.effort, 'disabled')
   assert.equal(added.type, 'additional_tools')
@@ -197,7 +219,7 @@ export function verifyPrefixTrial(cases, { label, arms, seed, native }, replaySt
   console.log(`${label}: Stable preserved ${at}/${at} pre-user items; negative controls rejected.\n  ${rows.join('\n  ')}`)
 }
 
-export function verifyAcrossTurns(cases, prefix, stable) {
+export function verifyAcrossTurns(cases, prefix, stable, splitBudget) {
   for (const kind of ['same', 'changed']) {
     const label = prefix + 'carry ' + kind
     const [first, last] = cases(label + ' first', 2)
@@ -228,17 +250,17 @@ export function verifyAcrossTurns(cases, prefix, stable) {
       assert.deepEqual([...first.tools ?? [], ...batches.flatMap(item => item.tools)].filter(isClock).map(tool => tool.name), clocks)
     }
 
-    const deadline = /The task deadline is (\S+Z)\.( This replaces the previous task deadline\.)?/
-    const reminders = items => items.flatMap(item => {
+    const deadline = /The task deadline is (.+? UTC|\S+Z)\.( This replaces the previous task deadline\.)?/
+    const reminders = items => items.flatMap((item, index) => {
       const match = typeof item.content === 'string' && deadline.exec(item.content)
       if (!match) return []
       assert.equal(item.role, 'developer')
-      assert.match(item.content, /<current_time_reminder>/)
-      return [match]
+      if (!splitBudget) assert.match(item.content, /<current_time_reminder>/)
+      return [{ timestamp: match[1], replacement: match[2], index }]
     })
     const initial = reminders(last.input)
     assert.equal(initial.length, 1)
-    assert.equal(initial[0][2], undefined)
+    assert.equal(initial[0].replacement, undefined)
     const calls = last.input.filter(item => item.type === 'function_call')
     const outputs = last.input.filter(item => item.type === 'function_call_output')
     assert.equal(calls.length, 1)
@@ -253,9 +275,14 @@ export function verifyAcrossTurns(cases, prefix, stable) {
     assert.ok(rest.every(item => !updateItem(item) && !toolItem(item) && !item.type?.startsWith('function_call')))
     const replacement = reminders(rest)
     assert.equal(replacement.length, 1)
-    assert.equal(replacement[0][2], ' This replaces the previous task deadline.')
-    assert.equal(Date.parse(replacement[0][1]) - Date.parse(initial[0][1]), kind === 'same' ? 0 : 1000)
-    assert.equal(reminders(rest.slice(user + 1)).length, 1)
+    assert.equal(replacement[0].replacement, ' This replaces the previous task deadline.')
+    assert.equal(Date.parse(replacement[0].timestamp) - Date.parse(initial[0].timestamp), kind === 'same' ? 0 : 1000)
+    if (splitBudget) {
+      assert.equal(replacement[0].index, user - 1)
+      assert.match(rest.at(-1).content, /^<current_time_reminder>/)
+    } else {
+      assert.ok(replacement[0].index > user)
+    }
     console.log(`${prefix ? label : 'explicit ' + label}: ${stable ? 'Stable' : 'Standard'} kept ${common(last.input, next.input)} and replaced the deadline; ${cache}`)
   }
 }

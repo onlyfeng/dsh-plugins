@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { apply, Config, settings } from '../index.js'
 import { decorate, isAstra, selected } from '../astra-adapter.js'
 import { createClock, createTools, deadlineAt, maxSleepMs } from '../clock.js'
-import { configurationUpdateMarker, maxCarriedSessions, maxProjectedReminders, reminderMarker } from '../projection.js'
+import { configurationUpdateMarker, maxCarriedSessions, maxProjectedReminders, reminderTagPrefix, stripReminderTags } from '../projection.js'
 
 const config = { provider: 'example', model: 'gpt-6.3-astra', astraClock: 'local', legacyProvider: 'legacy' }
 const normal = { provider: config.provider, model: config.model, reasoningEffort: 'medium' }
@@ -142,6 +142,8 @@ function host(input = config) {
   return { hooks, adapter, original, agent, step, routes, raw, adapters, reload(value) { routes = value } }
 }
 
+const utc = (ms, exact = false) => new Date(ms).toISOString().slice(0, exact ? 23 : 19).replace('T', ' ') + ' UTC'
+const notice = out => out.request.messages.findLast(m => m.content?.[0]?.text?.includes('The task deadline is ')).content[0].text
 const tail = out => out.request.messages.at(-1).content[0].text
 async function call(adapter, request) {
   const prepared = await adapter.prepareCall(request.provider, request.model, request.signal)
@@ -621,7 +623,7 @@ test('only the exact Responses model gets a new choice and prepared calls preser
 test('simultaneous turns, children, side conversations and auxiliary requests do not share reminders or clocks', async () => {
   const { hooks, adapter, agent, step } = host()
   const a = agent('a'), b = agent('b')
-  const [left, right] = await Promise.all([step(a, active, 1), step(b, active, 55)])
+  const [left, right] = await Promise.all([step(a, active, 1), step(b, active, 1055)])
   const [one, two] = await Promise.all([call(adapter, left), call(adapter, right)])
   assert.equal(one.wire, 'disabled')
   assert.equal(one.request.messages.at(-1).role, 'developer')
@@ -631,7 +633,7 @@ test('simultaneous turns, children, side conversations and auxiliary requests do
   assert.notEqual(tail(one), tail(two))
   assert.match(one.request.system, /clock_curr_time/)
   assert.match(one.request.system, /clock_sleep/)
-  assert.match(one.request.system, /keep going/)
+  assert.match(notice(one), /keep going/)
   assert.match(one.request.system, /stopping condition and next check/)
   assert.match(one.request.system, /verified progress, the blocker and remaining work/)
   assert.doesNotMatch(tail(one), /clock_curr_time|clock_sleep/)
@@ -987,7 +989,7 @@ test('constructing a Persistent stream does not commit a prefix or latch a fallb
     const unused = source.stream({ ...request, messages: [] })
     await unused[Symbol.asyncIterator]().return()
     const [valid] = await Array.fromAsync(source.stream(request))
-    assert.equal(valid.body.input[0].type, 'configuration_update')
+    assert.equal(valid.body.input[1].type, 'configuration_update')
     const late = source.stream(request)
     const [changed] = await Array.fromAsync(source.stream({ ...request, tools: [] }))
     assert.equal(changed.body.reasoning.effort, 'disabled')
@@ -1019,7 +1021,7 @@ test('a payload failure cannot commit a Stable prefix or a Standard fallback', a
       const source = prepared ? await adapter.prepareCall(request.provider, request.model, request.signal) : adapter
       if (candidate === 'fallback-after-prefix') {
         const [first] = await Array.fromAsync(source.stream(request))
-        assert.equal(first.body.input[0].type, 'configuration_update')
+        assert.equal(first.body.input[1].type, 'configuration_update')
       }
       const [user] = request.messages
       const stream = source.stream({ ...request, messages: candidate === 'prefix' ? [{ ...user, content: [] }] : [],
@@ -1035,7 +1037,7 @@ test('a payload failure cannot commit a Stable prefix or a Standard fallback', a
         assert.match(finish.reason.failure.message, /unexpected Responses payload/)
       }
       const [retry] = await Array.fromAsync(source.stream(request))
-      assert.equal(retry.body.input[0].type, 'configuration_update')
+      assert.equal(retry.body.input[1].type, 'configuration_update')
       hooks.dispose()
     }
   }
@@ -1116,11 +1118,11 @@ test('concurrent Stable submissions retain an identical prefix and latch Standar
       // A later request can already have extended the first submitted branch before the sibling responds.
       for (const candidate of [first, next]) {
         const [sent] = await Array.fromAsync(source.stream(candidate))
-        assert.equal(sent.body.input[0].type, 'configuration_update')
+        assert.equal(sent.body.input[1].type, 'configuration_update')
       }
     } finally { gate.resolve() }
     const [last] = await delayed
-    assert.equal(last.body.input[0].type, 'configuration_update')
+    assert.equal(last.body.input[1].type, 'configuration_update')
     const [retry] = await Array.fromAsync(source.stream(next))
     assert.equal(retry.body.reasoning.effort, same ? 'medium' : 'disabled')
     hooks.dispose()
@@ -1134,7 +1136,7 @@ test('a submitted Standard response from a retired step can veto but never repla
     const first = { ...await step(subject, active, 0, controller), finalPayload: true }
     const source = prepared ? await adapter.prepareCall(first.provider, first.model, first.signal) : adapter
     const [initial] = await Array.fromAsync(source.stream(first))
-    assert.equal(initial.body.input[0].type, 'configuration_update')
+    assert.equal(initial.body.input[1].type, 'configuration_update')
     const gate = Promise.withResolvers(), entered = Promise.withResolvers()
     const delayed = Array.fromAsync(source.stream({ ...first, messages: [],
       async onPayload(body) { entered.resolve(); await gate.promise; return body } }))
@@ -1142,7 +1144,7 @@ test('a submitted Standard response from a retired step can veto but never repla
     const next = { ...await step(subject, active, 1000, controller, 2), finalPayload: true }
     try {
       const [current] = await Array.fromAsync(adapter.stream(next))
-      assert.equal(current.body.input[0].type, 'configuration_update')
+      assert.equal(current.body.input[1].type, 'configuration_update')
     } finally { gate.resolve() }
     const [late] = await delayed
     assert.equal(late.body.reasoning.effort, 'disabled')
@@ -1192,10 +1194,10 @@ test('stable configuration mode anchors eligible turns and freezes prepared call
   const subject = agent('stable')
   const request = await step(subject)
   const first = await call(adapter, request)
-  assert.equal(first.request.messages[0].content[0].text, configurationUpdateMarker)
-  assert.equal(first.request.messages[1], request.messages[0])
+  assert.equal(first.request.messages[1].content[0].text, configurationUpdateMarker)
+  assert.equal(first.request.messages[2], request.messages[0])
   assert.equal(first.request.system, request.system)
-  assert.match(tail(first), /keep going/)
+  assert.match(notice(first), /keep going/)
   assert.deepEqual((await call(adapter, request)).request.messages, first.request.messages)
 
   const original = request.messages
@@ -1221,11 +1223,39 @@ test('stable configuration mode anchors eligible turns and freezes prepared call
   Object.assign(raw, Config({ ...stable, astraConfigurationUpdate: false }))
   hooks['loader/volatile-update']()
   const [frozen] = await Array.fromAsync(hotPrepared.stream(hotRequest))
-  assert.equal(frozen.request.messages[0].content[0].text, configurationUpdateMarker)
+  assert.equal(frozen.request.messages[1].content[0].text, configurationUpdateMarker)
   const standard = await call(adapter, hotRequest)
   assert.equal(standard.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
   hooks.dispose()
 })
+
+for (const stable of [false, true]) {
+  test(`${stable ? 'Stable' : 'Standard'} puts the budget before its user and the exact time last`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 500 })
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: stable })
+    const { body } = await call(adapter, { ...await step(agent('placement'), active, 500), finalPayload: true })
+    const user = body.input.findLastIndex(item => item.role === 'user')
+    const at = body.input.findLastIndex((item, index) => index < user && typeof item.content === 'string' &&
+      item.content.includes('The task deadline is '))
+    const notice = body.input[at]
+    assert.equal(notice.role, 'developer')
+    assert.match(notice.content, /^<persistent_mode>|^<developer_instructions>/)
+    assert.match(notice.content, /keep going/)
+    assert.ok(notice.content.includes('The task deadline is 1970-01-02 00:00:00 UTC.'))
+    assert.equal(body.input.at(-1).content, '<current_time_reminder>It is 1970-01-01 00:00:00 UTC.</current_time_reminder>')
+    if (stable) assert.deepEqual(body.input.slice(at + 1, user).map(item => item.type), ['configuration_update', 'additional_tools'])
+    else assert.equal(at, user - 1)
+    hooks.dispose()
+
+    const limited = host({ ...config, astraConfigurationUpdate: stable, astraMaxDurationMs: 1500 })
+    const fixed = await call(limited.adapter, { ...await limited.step(limited.agent('limited'), active, 500), finalPayload: true })
+    const text = fixed.body.input.findLast(item => typeof item.content === 'string' &&
+      item.content.includes('The task deadline is ')).content
+    assert.ok(text.includes('The task deadline is 1970-01-01 00:00:02.000 UTC.'))
+    assert.ok(text.includes('Fixed limit: 1970-01-01 00:00:02.000 UTC. It cannot renew.'))
+    limited.hooks.dispose()
+  })
+}
 
 for (const stable of [false, true]) {
   test(`${stable ? 'Stable' : 'Standard'} replays a completed turn in place and starts a fresh fixed limit`, async () => {
@@ -1253,9 +1283,12 @@ for (const stable of [false, true]) {
     assert.equal(body.input.filter(item => item.type === 'configuration_update').length, Number(stable))
     assert.deepEqual(body.reasoning, last.body.reasoning)
     assert.deepEqual(body.tools, last.body.tools)
-    assert.match(body.input.at(-1).content, /This replaces the previous task deadline[\s\S]*Any fixed limit from the previous task no longer applies/)
-    assert.ok(body.input.at(-1).content.includes(new Date(at + 3002).toISOString()))
-    assert.doesNotMatch(body.input.at(-1).content, /<persistent_mode>/)
+    const replacement = body.input.at(-3).content
+    assert.match(replacement, /This replaces the previous task deadline[\s\S]*Any fixed limit from the previous task no longer applies/)
+    assert.ok(replacement.includes(utc(at + 3002, true)))
+    assert.doesNotMatch(replacement, /<persistent_mode>/)
+    assert.equal(body.input.at(-2).role, 'user')
+    assert.match(body.input.at(-1).content, /^<current_time_reminder>/)
     assert.deepEqual((await call(adapter, request)).body, body)
     assert.doesNotMatch(JSON.stringify(request.messages), /current_time_reminder|configuration_update/)
     hooks.dispose()
@@ -1268,7 +1301,7 @@ test('only a confirmed, consecutive main turn can carry a Stable prefix', async 
     const subject = agent(boundary)
     const first = await step(subject)
     const sent = await call(adapter, { ...first, finalPayload: true })
-    assert.equal(sent.body.input[0].type, 'configuration_update')
+    assert.equal(sent.body.input[1].type, 'configuration_update')
     const event = (type, data) => hooks['session/event'](subject.session, { type, data: { turn: 1, step: 1, ...data } })
     if (boundary === 'attempt') event('assistant/attempt')
     if (boundary !== 'unconfirmed') event('assistant/message')
@@ -1287,7 +1320,7 @@ test('only a confirmed, consecutive main turn can carry a Stable prefix', async 
     assert.equal(body.reasoning.effort, 'disabled', boundary)
     assert.ok(body.input.every(item => item.type !== 'configuration_update'), boundary)
     if (boundary === 'tools restricted') assert.deepEqual(body.tools.map(tool => tool.name), ['clock_curr_time'])
-    assert.doesNotMatch(body.input.at(-1).content, /previous task deadline/, boundary)
+    assert.doesNotMatch(JSON.stringify(body.input), /previous task deadline/, boundary)
     hooks.dispose()
   }
 })
@@ -1313,8 +1346,14 @@ test('the response from a rejected attempt cannot seed a turn after a middleware
     const messages = [...first.messages, { role: 'assistant', content: [] }, ...next.messages]
     const { body } = await call(adapter, { ...next, messages, finalPayload: true })
     assert.equal(body.input[0].role, 'user')
-    assert.doesNotMatch(JSON.stringify(body.input), /previous task deadline|1970-01-01T00:00:00.000Z/)
-    assert.match(body.input.at(-1).content, /^<persistent_mode>/)
+    assert.doesNotMatch(JSON.stringify(body.input), /previous task deadline|1970-01-01 00:00:00 UTC/)
+    const at = body.input.findLastIndex(item => typeof item.content === 'string' &&
+      item.content.includes('<developer_instructions>'))
+    assert.ok(at >= 0)
+    assert.equal(body.input.at(-2).role, 'user')
+    assert.ok(body.input.slice(at + 1, -2).every(item => item.type === 'configuration_update' || item.type === 'additional_tools'))
+    assert.equal(body.input.at(-2).role, 'user')
+    assert.match(body.input.at(-1).content, /^<current_time_reminder>/)
     hooks.dispose()
   }
 })
@@ -1334,7 +1373,7 @@ test('unused carried prefixes are evicted at the session bound', async () => {
   for (const [{ subject, request }, replays] of [[oldest, false], [newest, true]]) {
     const next = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
     const { body } = await call(adapter, { ...next, messages: [...request.messages, ...next.messages], finalPayload: true })
-    assert.equal(body.input[0].type === 'configuration_update', replays)
+    assert.equal(body.input[1].type === 'configuration_update', replays)
   }
   hooks.dispose()
 })
@@ -1450,7 +1489,7 @@ for (const when of ['before admission', 'after admission', 'after projection', '
     const release = await holdPayload(adapter, { ...first, messages: [] })
     event('llm/retry')
     event('llm/retry-started')
-    assert.equal(switchIndex(await sendPayload(adapter, first)), 0)
+    assert.equal(switchIndex(await sendPayload(adapter, first)), 1)
     finish(1)
     if (when === 'before admission') await release()
     const next = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
@@ -1462,20 +1501,20 @@ for (const when of ['before admission', 'after admission', 'after projection', '
     if (pending) await release()
     const body = pending ? await pending() : await sendPayload(adapter, second)
     if (when.endsWith('admission') || when === 'after a fresh anchor') {
-      assert.equal(switchIndex(body), 2, 'use a fresh anchor rather than the disputed prefix')
+      assert.equal(switchIndex(body), 3, 'use a fresh anchor rather than the disputed prefix')
       assert.doesNotMatch(JSON.stringify(body), /previous task deadline/)
       if (when === 'after a fresh anchor') {
         await release()
         assert.deepEqual(await sendPayload(adapter, second), body)
       }
     } else {
-      assert.equal(switchIndex(body), 0, 'do not replace an already projected request')
+      assert.equal(switchIndex(body), 1, 'do not replace an already projected request')
       if (when === 'after second turn') {
         finish(2)
         await release()
         const third = await step(subject, active, 2000, new AbortController(), 1, undefined, 3)
         const result = await sendPayload(adapter, { ...third, messages: [...history, ...third.messages] })
-        assert.equal(switchIndex(result), history.length)
+        assert.equal(switchIndex(result), history.length + 1)
       } else {
         if (!pending) await release()
         assert.equal(switchIndex(await sendPayload(adapter, second)), -1)
@@ -1508,7 +1547,7 @@ test('a retired sibling extending the same baseline is checked even when the fir
   const release = await holdPayload(adapter, { ...second, messages: [...history, ...first.messages] })
   await step(subject, active, 2000, ctrl, 3)
   const fourth = { ...await step(subject, active, 3000, ctrl, 4), messages: history }
-  assert.equal(switchIndex(await sendPayload(adapter, fourth)), 0)
+  assert.equal(switchIndex(await sendPayload(adapter, fourth)), 1)
   await release()
   assert.equal(switchIndex(await sendPayload(adapter, fourth)), -1)
   hooks.dispose()
@@ -1519,13 +1558,13 @@ test('concurrent identical final payloads do not diverge when one hook strips th
     const { hooks, adapter, agent, step } = stableHost()
     const request = await step(agent('identical-wire'))
     const clean = { ...request, onPayload(body) {
-      for (const item of body.input) item.content = item.content.replace('\n' + reminderMarker, '')
+      for (const item of body.input) item.content = stripReminderTags(item.content)
       return body
     } }
     const release = await holdPayload(adapter, earlyFirst ? request : clean)
     const first = await sendPayload(adapter, earlyFirst ? clean : request)
     assert.deepEqual(await release(), first)
-    assert.equal(switchIndex(await sendPayload(adapter, request)), 0)
+    assert.equal(switchIndex(await sendPayload(adapter, request)), 1)
     hooks.dispose()
   }
 })
@@ -1564,13 +1603,13 @@ for (const timing of ['before close', 'after close', 'dispatch unknown', 'known 
       // Serialize without forwarding a response or response chunk. The
       // consumer can see usage before the provider establishes dispatch.
       for await (const { body } of stream.call(this, model, context, options)) {
-        assert.equal(switchIndex(body), identical ? 0 : -1)
+        assert.equal(switchIndex(body), identical ? 1 : -1)
       }
       answers.push(() => options.onResponse({ status: 200, headers: {} }, model))
       yield { type: 'usage', usage: {} }
     }
     const first = await step(subject, active, 0, ctrl)
-    assert.equal(switchIndex(await sendPayload(adapter, first)), 0)
+    assert.equal(switchIndex(await sendPayload(adapter, first)), 1)
     held = true
     const request = identical ? first : { ...first, messages: [] }
     const iterators = []
@@ -1591,7 +1630,7 @@ for (const timing of ['before close', 'after close', 'dispatch unknown', 'known 
     if (identical) answers[0]()
     const history = [...first.messages, { role: 'assistant', content: [] }]
     const result = await sendPayload(adapter, { ...next, messages: [...history, ...next.messages] })
-    assert.equal(switchIndex(result), timing === 'known before projection' ? 0 : history.length)
+    assert.equal(switchIndex(result), timing === 'known before projection' ? 1 : history.length + 1)
     hooks.dispose()
   })
 }
@@ -1644,7 +1683,7 @@ for (const boundary of ['unchanged', 'changed tool', 'changed historical item'])
     const compacted = await send(next, true)
     assert.equal(compacted.reasoning.effort, 'medium')
     assert.ok(reminders(compacted) < maxProjectedReminders)
-    assert.ok(!JSON.stringify(compacted).includes(reminderMarker))
+    assert.ok(!JSON.stringify(compacted).includes(reminderTagPrefix))
     if (boundary === 'unchanged') {
       assert.deepEqual(await send(next), compacted, 'the compacted payload is the full retry baseline')
     } else {
@@ -1656,13 +1695,48 @@ for (const boundary of ['unchanged', 'changed tool', 'changed historical item'])
   })
 }
 
+test('Stable evicts one of two identical same-second ticks without losing its prefix', async () => {
+  const { hooks, adapter, agent, step } = stableHost()
+  const subject = agent('same-second-eviction')
+  const timeline = []
+  const complete = (turn, step) => {
+    for (const type of ['assistant/message', 'step/end', 'turn/end']) {
+      hooks['session/event'](subject.session, { type, data: { turn, step, reason: { kind: 'completed' } } })
+    }
+    timeline.push({ role: 'assistant', content: [{ type: 'text', text: 'done ' + turn }] })
+  }
+  const time = '<current_time_reminder>It is 1970-01-01 00:00:00 UTC.</current_time_reminder>'
+  const ticks = body => body.input.filter(item => item.content === time).length
+  const first = await step(subject, active, 1)
+  timeline.push(...first.messages)
+  assert.equal(ticks(await sendPayload(adapter, { ...first, messages: [...timeline] })), 1)
+  complete(1, 1)
+
+  const ctrl = new AbortController()
+  const second = await step(subject, active, 2, ctrl, 1, undefined, 2)
+  timeline.push(...second.messages)
+  assert.equal(ticks(await sendPayload(adapter, { ...second, messages: [...timeline] })), 2)
+  for (let n = 2; n < maxProjectedReminders; n++) {
+    timeline.push({ role: 'assistant', content: [{ type: 'text', text: 'step ' + n }] })
+    const next = await step(subject, active, n * 1000, ctrl, n, undefined, 2)
+    assert.ok(switchIndex(await sendPayload(adapter, { ...next, messages: [...timeline] })) >= 0)
+  }
+  complete(2, maxProjectedReminders - 1)
+  const third = await step(subject, active, maxProjectedReminders * 1000, new AbortController(), 1, undefined, 3)
+  const request = { ...third, messages: [...timeline, ...third.messages] }
+  const compacted = await sendPayload(adapter, request)
+  assert.equal(ticks(compacted), 1)
+  assert.deepEqual(await sendPayload(adapter, request), compacted, 'eviction still admits a Stable retry')
+  hooks.dispose()
+})
+
 test('a removed sticky baseline and a changed tool shape latch legacy for the turn', async () => {
   const stable = { ...config, astraConfigurationUpdate: true }
   const { hooks, adapter, agent, step, routes, reload } = host(stable)
   routes.get(active.provider).reasoning = 'high'
   const subject = agent('baseline'), controller = new AbortController()
   const first = await call(adapter, await step(subject, active, 0, controller, 1))
-  assert.equal(first.request.messages[0].content[0].text, configurationUpdateMarker)
+  assert.equal(first.request.messages[1].content[0].text, configurationUpdateMarker)
 
   const next = profiles()
   const profile = next.get(active.provider)
@@ -1675,7 +1749,7 @@ test('a removed sticky baseline and a changed tool shape latch legacy for the tu
   const shaped = agent('shaped'), ctrl = new AbortController()
   const request = await step(shaped, active, 0, ctrl, 1)
   const anchored = await call(adapter, request)
-  assert.equal(anchored.request.messages[0].content[0].text, configurationUpdateMarker)
+  assert.equal(anchored.request.messages[1].content[0].text, configurationUpdateMarker)
   request.tools = request.tools.filter(tool => tool.name !== 'clock_sleep')
   const fallback = await call(adapter, request)
   assert.equal(fallback.request.messages.some(item => item.content?.[0]?.text === configurationUpdateMarker), false)
@@ -1731,7 +1805,7 @@ test('Stable checks the captured endpoint and tool capabilities before the first
           assert.equal(resolved.compat.supportsAdditionalTools, change !== 'declarations')
           return body
         } }))
-        assert.equal(result.body.input[0].type, 'configuration_update')
+        assert.equal(result.body.input[1].type, 'configuration_update')
       }
       assert.equal(calls, 2)
       hooks.dispose()
@@ -1826,7 +1900,7 @@ test('the switch precedes the exact initiating user and never follows earlier cl
     }
     const first = await run((assistant, user, context) => [assistant, user, context])
     assert.deepEqual(first.input.map(item => item.type ?? item.role),
-      ['assistant', 'configuration_update', 'additional_tools', 'user', 'user', 'developer'])
+      ['assistant', 'developer', 'configuration_update', 'additional_tools', 'user', 'user', 'developer'])
     for (const shape of [
       (assistant, user, context) => [assistant, context],
       (assistant, user) => [user, assistant],
@@ -1902,13 +1976,13 @@ test('time coalesces within a second, renews at 12h and resets on a change of mo
   const first = await tick(0, 1)
   const rapid = await tick(999, 2)
   assert.deepEqual(rapid.request.messages.slice(0, -1), first.request.messages)
-  assert.equal(tail(await tick(1000, 3)), '<current_time_reminder>It is 1970-01-01T00:00:01.000Z.</current_time_reminder>')
+  assert.equal(tail(await tick(1000, 3)), '<current_time_reminder>It is 1970-01-01 00:00:01 UTC.</current_time_reminder>')
   assert.match(tail(await tick(half - 1, 4)), /^<current_time_reminder>/)
-  assert.ok(tail(await tick(half, 5)).includes(new Date(day + half).toISOString()))
+  assert.ok(tail(await tick(half, 5)).includes(utc(day + half)))
   const plain = await tick(half + 1, 6, normal)
   assert.equal(plain.wire, 'medium')
   assert.doesNotMatch(JSON.stringify(plain.request), /persistent_mode|current_time_reminder/)
-  assert.ok(tail(await tick(half + 2, 7)).includes(new Date(day + half + 2).toISOString()))
+  assert.ok(tail(await tick(half + 2, 7)).includes(utc(day + half + 2)))
   assert.equal(deadlineAt(day, 5 * day), 6 * day)
   assert.equal(deadlineAt(10 * day, 1), day + 1)
   hooks.dispose()
@@ -1943,16 +2017,16 @@ test('limits survive settings edits, switches and steers and guard dispatch, ret
   assert.equal(first.messages[0].source.astraMaxDurationMs, 1000)
   assert.deepEqual(input.source, { kind: 'user' })
   assert.equal(first.messages[0].content, input.content)
-  const deadline = new Date(start + 1000).toISOString()
-  assert.ok(tail(await call(adapter, first)).includes(deadline))
-  assert.match(tail(await call(adapter, first)), /cannot renew/)
+  const deadline = utc(start + 1000, true)
+  assert.ok(notice(await call(adapter, first)).includes(deadline))
+  assert.match(notice(await call(adapter, first)), /cannot renew/)
   Object.assign(raw, Config({ ...config, astraMaxDurationMs: day }))
   hooks['loader/volatile-update']()
   t.mock.timers.tick(500)
   assert.equal((await call(adapter, await enter(2, normal))).wire, 'medium')
   const retry = await enter(3, active, [input])
   assert.equal(retry.messages[0], input)
-  assert.ok(tail(await call(adapter, retry)).includes(deadline))
+  assert.ok(notice(await call(adapter, retry)).includes(deadline))
   const pending = adapter.stream(retry)
   assert.equal(hooks.guard({ agent: subject, toolStep: {} }), undefined)
   t.mock.timers.tick(500)
@@ -2227,7 +2301,7 @@ test('an indexed 400 must refer to the update in this serialized Stable request'
     const source = prepared ? await adapter.prepareCall(req.provider, req.model, req.signal) : adapter
     const user = mode === 'fallback' ? { ...req.messages[0], id: 'unrelated' } : req.messages[0]
     const messages = [{ role: 'assistant', content: [{ type: 'text', text: 'history' }] }, user]
-    const param = 'input[2].reasoning.effort', message = "Unsupported value: 'disabled'."
+    const param = 'input[3].reasoning.effort', message = "Unsupported value: 'disabled'."
     for (const [detail, expected] of [
       [{ error: { param, message } }, mode === 'stable'],
       [{ message: JSON.stringify({ error: { param, message } }) }, mode === 'stable'],
@@ -2247,7 +2321,7 @@ test('an indexed 400 must refer to the update in this serialized Stable request'
           body.input.unshift({ role: 'system', content: 'host prefix' })
         } }))
       assert.equal(chunks.length, 2)
-      assert.equal(chunks[0].body.input.findIndex(item => item.type === 'configuration_update'), mode === 'stable' ? 2 : -1)
+      assert.equal(chunks[0].body.input.findIndex(item => item.type === 'configuration_update'), mode === 'stable' ? 3 : -1)
       const result = chunks[1].reason.failure
       if (expected) assert.ok(result.message.startsWith(failure.message + '\nAstra Persistent requires'))
       else assert.equal(result, failure)
