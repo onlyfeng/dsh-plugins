@@ -1530,6 +1530,72 @@ test('concurrent identical final payloads do not diverge when one hook strips th
   }
 })
 
+for (const configurationUpdate of [true, false]) {
+  test(`same-baseline siblings compare the whole payload (${configurationUpdate ? 'Stable' : 'Standard'})`, async () => {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: configurationUpdate })
+    const subject = agent('different-temperature')
+    const first = await step(subject)
+    const changed = await holdPayload(adapter, first)
+    const ordinary = await sendPayload(adapter, { ...first, onPayload: body => ({ ...body, temperature: 0.3 }) })
+    const other = await changed()
+    assert.deepEqual(ordinary, { ...other, temperature: 0.3 })
+    if (configurationUpdate) assert.equal(switchIndex(await sendPayload(adapter, first)), -1)
+    for (const type of ['assistant/message', 'step/end', 'turn/end']) {
+      hooks['session/event'](subject.session, { type, data: { turn: 1, step: 1, reason: { kind: 'completed' } } })
+    }
+    const next = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
+    const body = await sendPayload(adapter, { ...next, messages: [...first.messages, ...next.messages] })
+    assert.doesNotMatch(JSON.stringify(body), /previous task deadline/)
+    hooks.dispose()
+  })
+}
+
+for (const timing of ['before close', 'after close', 'dispatch unknown', 'known before projection', 'second dispatch unknown']) {
+  test(`a closed or aborted stream treats response evidence correctly: ${timing}`, async () => {
+    const { hooks, adapter, agent, step, routes } = stableHost()
+    const subject = agent(timing), ctrl = new AbortController()
+    const provider = routes.get(active.provider).piProvider
+    const stream = provider.streamSimple
+    const answers = []
+    let held
+    const identical = timing === 'known before projection' || timing === 'second dispatch unknown'
+    provider.streamSimple = async function* (model, context, options) {
+      if (!held) return yield* stream.call(this, model, context, options)
+      // Serialize without forwarding a response or response chunk. The
+      // consumer can see usage before the provider establishes dispatch.
+      for await (const { body } of stream.call(this, model, context, options)) {
+        assert.equal(switchIndex(body), identical ? 0 : -1)
+      }
+      answers.push(() => options.onResponse({ status: 200, headers: {} }, model))
+      yield { type: 'usage', usage: {} }
+    }
+    const first = await step(subject, active, 0, ctrl)
+    assert.equal(switchIndex(await sendPayload(adapter, first)), 0)
+    held = true
+    const request = identical ? first : { ...first, messages: [] }
+    const iterators = []
+    for (let i = 0; i < (timing === 'second dispatch unknown' ? 2 : 1); i++) {
+      const iterator = adapter.stream({ ...request, finalPayload: true })[Symbol.asyncIterator]()
+      assert.equal((await iterator.next()).value.type, 'usage')
+      iterators.push(iterator)
+    }
+    for (const type of ['assistant/message', 'step/end', 'turn/end']) {
+      hooks['session/event'](subject.session, { type, data: { turn: 1, step: 1, reason: { kind: 'completed' } } })
+    }
+    if (timing.endsWith('close')) ctrl.abort()
+    if (timing === 'before close') answers[0]()
+    for (const iterator of iterators) await iterator.return()
+    if (timing === 'after close') answers[0]()
+    held = false
+    const next = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
+    if (identical) answers[0]()
+    const history = [...first.messages, { role: 'assistant', content: [] }]
+    const result = await sendPayload(adapter, { ...next, messages: [...history, ...next.messages] })
+    assert.equal(switchIndex(result), timing === 'known before projection' ? 0 : history.length)
+    hooks.dispose()
+  })
+}
+
 test('a duplicated control marker cannot leave the serializer or poison a later valid request', async () => {
   const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
   const request = { ...await step(agent('control-marker')), finalPayload: true }
