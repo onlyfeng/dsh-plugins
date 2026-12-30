@@ -62,16 +62,16 @@ DSH 会记录会话的模型选择，重开时可能仍为 Persistent。插件�
 
 ### 升级和手动部署
 
-#### 未发布候选（DSH 0.4 `next`）
+#### 0.6.4-dsh04.5（DSH 0.4 `next`）
 
 - Persistent 的工作说明向官方靠拢：跟进已启动的操作直到完成或达到停止条件，交付前主动补验证，不因暂时没有可做的事就结束仍有用的工作。固定时限、用户停止和 DSH 权限不变。
 - 每轮预算放在发起用户消息之前，当前时间放在输入末尾。滚动预算和当前时间改用秒级 UTC 文本，固定时限保留毫秒。连续回合仍在原位置回放这些提示，协议和缓存前缀规则不变。
-- 实验性「稳定前缀」维持现有开关和校验，没有扩大启用范围，也没有改成默认。
-- 升级：结束运行中的任务，发布后在同一 profile 的版本列表选择新候选。不需要迁移配置。DSH 0.3 保持 `0.6.3`。本节描述工作区中的下一版改动，版本号和市场索引在发布时写入。
+- 同一秒的提醒即使显示文本相同，也能分别确认归属；Stable 淘汰其中一条时不会因此误退回 Standard。Stable 仍需显式开启，Standard 仍是默认。
+- 从 `0.6.4-dsh04.4` 升级：先结束运行中的任务，刷新插件市场，在原 profile 的版本列表手动选择 `0.6.4-dsh04.5`。不需要迁移配置。DSH 0.3 保持 `0.6.3`。
 
 > **English:** Persistent guidance now asks for end-to-end follow-through and verification, adapted to DSH tools and limits. Each turn declares its budget before the initiating user message and keeps the current time at the tail. Rolling times use second-resolution UTC; short fixed limits keep milliseconds. Stable prefixing remains opt-in with the same protocol checks. Select the next candidate in the same profile once published. No configuration migration is needed. This section documents unreleased working-tree changes.
 
-#### 0.6.4-dsh04.4（DSH 0.4 `next`）
+#### 0.6.4-dsh04.4
 
 - 稳定前缀现在对比 pi-ai 最终发出的 Responses 请求。同一基线的并发请求即使只在采样参数上有差异，也不会被当成同一请求。确认分叉后，本轮后续请求改用标准协议，不重发已提交的请求。
 - 请求取消后，迟到的响应仍可否决旧前缀，但不能成为下一轮的基线。若无法确认某个已关闭请求是否发出，下一轮不复用该前缀。
