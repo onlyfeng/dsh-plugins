@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { createClock, createTools, expired, limitReached, untilCheck } from './clock.js'
 import { maxCarriedSessions, projectPersistent } from './projection.js'
 import { intercept, isAstra, persistent, selected, targeted } from './astra-adapter.js'
+import { extendsWire } from './astra-wire.js'
 import { admitRecovery, idle, markLimit, recoveryCommand } from './recovery.js'
 
 function primary(agent) {
@@ -153,6 +154,26 @@ function reminder(time, renewed, guidance, newTurn) {
   ].filter(Boolean).join('\n')
 }
 
+// A turn's submissions are evidence even if their response arrives too late
+// to be confirmed. Weak keys keep only baselines still reachable by a caller.
+function recordSubmission(chain, previous, sent, matches) {
+  const stable = sent.state.configurationUpdate
+  const key = previous ?? chain
+  const sibling = chain.submissions.get(key)
+  const conflict = chain.protocol !== undefined && chain.protocol !== stable
+  const differs = stable && sibling && (!isDeepStrictEqual(sibling.state, sent.state) ||
+    sibling.wire?.digest !== sent.wire?.digest)
+  if (chain.disputed || !matches || conflict || differs || sent.lineage?.disputed) {
+    chain.disputed = true
+    chain.lineage.disputed = true
+    chain.submissions = new WeakMap()
+    return false
+  }
+  chain.protocol = stable
+  if (stable && !sibling) chain.submissions.set(key, sent)
+  return true
+}
+
 export function applyAstra(ctx, config) {
   if (config.astraClock === 'local' && !config.provider?.trim()) throw new Error('Astra Persistent needs a provider')
   if (config.astraClock === 'local' && !isAstra(config.model)) throw new Error('astraClock requires GPT-6.3 Astra or Astra Fast')
@@ -274,10 +295,13 @@ export function applyAstra(ctx, config) {
     const duration = active && !limits.has(signal) && restored === undefined ? config.astraMaxDurationMs : undefined
     const userID = active && step === 1 && restored === undefined && !hostRecovered
       ? decision.messages.find(message => message.source?.kind === 'user')?.id : undefined
+    const prior = find(agent)
+    const chain = prior?.signal === signal && prior.turn === turn && prior.active && active
+      ? prior.chain : { submissions: new WeakMap(), lineage: {} }
     const token = Symbol()
     signalSteps.set(signal, token)
     steps.set(agent.session.id, { agent, route, model, signal, turn, step, root, active, restored, userID, modelSelection, token,
-      carried: userID == null ? undefined : carried,
+      chain, carried: userID == null ? undefined : carried,
       ...capture(agent, signal), attempt: 0, issued: 0, accepted: 0,
       duration, expiresAt: restored !== undefined ? saved.expiresAt : limits.get(signal) })
     // DSH normally omits identical request headers across turns. Ask it to
@@ -297,14 +321,16 @@ export function applyAstra(ctx, config) {
     const step = steps.get(session.id)
     if (step?.agent.session !== session || step.turn !== event.data.turn) return
     if (event.type === 'step/end' && event.data.step === step.step) step.started = false
-    if (event.type === 'assistant/attempt' && event.data.step === step.step) {
-      // Middleware can reject even a completed adapter stream. A retry may
-      // be answered by middleware without ever reaching this adapter again.
+    if (['assistant/attempt', 'llm/retry', 'llm/retry-started'].includes(event.type) && event.data.step === step.step) {
+      // Middleware can reject a completed stream or answer a retry directly.
+      // Keep the sent comparison baseline, not its eligibility to carry.
       step.ordinary = undefined
       step.submittedProjection = undefined
       step.confirmedProjection = undefined
       step.attempt++
       step.accepted = step.issued
+      if (event.type !== 'assistant/attempt') clearTimeout(step.retryTimer)
+      if (event.type === 'llm/retry' && step.time?.expiresAt !== undefined) watchRetry(step, event.data.delayMs)
     } else if (event.type === 'assistant/message' && event.data.step === step.step && !event.data.interrupted) {
       // Only a committed response proves the effective effort and makes a
       // submitted projection eligible to carry past this turn.
@@ -317,7 +343,8 @@ export function applyAstra(ctx, config) {
     } else if (event.type === 'turn/end') {
       const projection = projections.get(step.signal)
       if (step.active && !step.signal.aborted && event.data.reason?.kind === 'completed' &&
-          projection?.entries && projection === step.confirmedProjection) {
+          projection?.state.entries && projection === step.confirmedProjection &&
+          !projection.lineage.disputed && (!projection.state.configurationUpdate || projection.wire)) {
         carriedTurns.delete(session)
         carriedTurns.set(session, projection)
         if (carriedTurns.size > maxCarriedSessions) carriedTurns.delete(carriedTurns.keys().next().value)
@@ -330,9 +357,8 @@ export function applyAstra(ctx, config) {
       if (step.duration) step.expiresAt = event.time + step.duration
       limits.set(step.signal, step.expiresAt)
       step.time = clock.prepare(step.agent, step.signal, event.time, step.restored, step.expiresAt)
-    } else if (event.data.step === step.step && step.time?.expiresAt !== undefined) {
+    } else if (event.type === 'step/end' && event.data.step === step.step) {
       clearTimeout(step.retryTimer)
-      if (event.type === 'llm/retry') watchRetry(step, event.data.delayMs)
     }
   }, { global: true })
   ctx.on('agent/inbox/inserted', ({ agent }) => clock.interrupt(agent))
@@ -434,8 +460,10 @@ export function applyAstra(ctx, config) {
     project(request, efforts, step, attempt) {
       const clocks = step.clocks.filter(clock => ownsDeclaration(request, clock, true))
       const guidance = instructions(request, tools, clocks)
+      const chain = step.chain
       const previousProjection = projections.get(request.signal)
-      const retained = previousProjection?.turn === step.turn ? previousProjection : undefined
+      const retained = previousProjection?.state.turn === step.turn ? previousProjection : undefined
+      const carried = step.carried?.lineage.disputed ? undefined : step.carried
       const completed = baselines.get(step.agent.session)?.get(routeKey(request))
       const baseline = completed && completed.route === efforts.route ? completed.reasoningEffort : efforts.preferred
       const stable = efforts.configurationUpdate === true
@@ -445,8 +473,8 @@ export function applyAstra(ctx, config) {
         messages: request.messages, time: step.time, turn: step.turn,
         route: [request.provider, request.model, efforts.route],
         shape: [request.system, guidance, request.tools, clocks.map(tool => tool.name)],
-        previous: retained, carried: step.carried, userPosition,
-        configurationUpdate: stable, baseline,
+        previous: retained?.state, carried: carried?.state, userPosition,
+        configurationUpdate: stable && chain.protocol !== false && !chain.disputed && !retained?.lineage.disputed, baseline,
         replayStandard: !stable && request.provider !== config.legacyProvider,
         validBaseline: value => value === undefined || (efforts.fixed?.includes(value) &&
           runtime.choices(request)?.fixed?.includes(value)),
@@ -454,27 +482,34 @@ export function applyAstra(ctx, config) {
         content: (renewed, first, newTurn) => first === false && !renewed
           ? tick(step.time) : reminder(step.time, renewed, stable && first ? guidance : undefined, newTurn),
       })
-      // Requests built from the same prefix can reach the provider in either order.
-      // Compare siblings even if the first response has already been extended by another request.
-      if (!step.projectionBatch || step.projectionBatch.previous !== previousProjection) {
-        step.projectionBatch = { previous: previousProjection }
-      }
-      const batch = step.projectionBatch
+      const previousWire = projected.state.configurationUpdate
+        ? retained?.wire ?? (projected.replayed ? carried.wire : undefined)
+        : undefined
+      // Share just an invalidation flag along real replays, not previous
+      // turns' submission maps. A fresh anchor starts an independent lineage.
+      const lineage = projected.replayed ? carried.lineage : chain.lineage
       let submitted = false
-      const commit = () => {
+      const commit = wire => {
         if (submitted) return
         submitted = true
-        if (find(step.agent) !== step || !step.started || !step.active || step.signal.aborted || step.attempt !== attempt) return
-        const current = projections.get(request.signal)
-        if (current === previousProjection) {
-          batch.first = projected.state
-          projections.set(request.signal, projected.state)
-          step.submittedProjection = projected.state
-        } else if (current?.entries && !isDeepStrictEqual(batch.first, projected.state)) {
-          // Both requests were submitted. Their digests or clock projections disagree.
-          projections.set(request.signal, { turn: step.turn, configurationUpdate: false })
-          step.submittedProjection = undefined
+        if (!runtime.live || step.signal.aborted) return
+        const sent = { state: projected.state, wire, lineage }
+        const matches = extendsWire(previousWire, wire, projected.compacted)
+        const consistent = recordSubmission(chain, retained, sent, matches)
+        const active = find(step.agent)
+        if (!active?.active || active.chain !== chain) return
+        if (!consistent) {
+          // A retired response can veto this turn, never confirm or replace it.
+          projections.set(request.signal, { state: { turn: step.turn, configurationUpdate: false }, lineage: chain.lineage })
+          active.submittedProjection = undefined
+          active.confirmedProjection = undefined
+          return
         }
+        if (active !== step || !step.started || step.attempt !== attempt) return
+        if (projections.get(request.signal) !== previousProjection) return
+        chain.lineage = lineage
+        projections.set(request.signal, sent)
+        step.submittedProjection = sent
       }
       if (!projected.state.configurationUpdate) {
         const system = [request.system, guidance].filter(Boolean).join('\n\n')
@@ -484,13 +519,14 @@ export function applyAstra(ctx, config) {
       const projection = Object.freeze({
         configurationUpdate: true,
         baseline: projected.state.baseline,
+        reminders: Object.freeze(projected.state.entries.map(entry => entry.content)),
         clockNames: Object.freeze(clocks.map(tool => tool.name)),
         tools: Object.freeze(clocks.filter(tool => request.tools?.some(item => item.name === tool.name && !item.deferLoading))
           .map(tool => tool.name)),
         deferredTools: Object.freeze(clocks.filter(tool => request.tools?.some(item => item.name === tool.name && item.deferLoading) &&
           declared(request, tool.name)).map(tool => tool.name)),
       })
-      return { commit, projection, request: { ...request, messages: projected.messages } }
+      return { commit, projection, previousWire, request: { ...request, messages: projected.messages } }
     },
   }
   // DSH checks conflicts and validates allow lists against the unscoped

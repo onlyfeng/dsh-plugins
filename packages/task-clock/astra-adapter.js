@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { applyConfigurationUpdate } from './projection.js'
+import { measureWire } from './astra-wire.js'
 
 const requestProjection = new AsyncLocalStorage()
 const updatePositions = new WeakMap()
@@ -201,9 +202,9 @@ function view(base, profile, model, level, wire, stable = false) {
     piProvider.streamSimple = (resolved, context, options) => {
       const attempt = requestProjection.getStore()
       if (!attempt) throw new Error('Astra Persistent lost its prepared projection')
-      const { projection, commit } = attempt
+      const { projection, submit } = attempt
       // A 200 response followed by a stream error may have no status or request id on its finish chunk.
-      const onResponse = (...args) => { commit(); return options?.onResponse?.(...args) }
+      const onResponse = (...args) => { submit(); return options?.onResponse?.(...args) }
       if (!stable) return streamSimple.call(profile.piProvider, resolved, context, { ...options, onResponse })
       // On native routes pi-ai owns both the ordinary wire baseline and
       // in-history fixed efforts. Only its final switch is ours to reposition.
@@ -223,6 +224,9 @@ function view(base, profile, model, level, wire, stable = false) {
             // Native serialization can insert or remove tools and effort changes.
             // Only diagnose a gateway error at our final wire position.
             updatePositions.set(projection, payload.input.findLastIndex(item => item?.type === 'configuration_update'))
+            const measured = measureWire(payload, projection.reminders, attempt.previousWire)
+            attempt.wire = measured.wire
+            return measured.payload
           }
           return payload
         },
@@ -313,10 +317,11 @@ export function decorate(base, config, runtime) {
       if (efforts.configurationUpdate && efforts.route !== current.route) {
         throw new Error('Astra Persistent route changed. Prepare a new request.')
       }
-      const { request, projection, commit } = planned.project()
+      const { request, projection, previousWire, commit } = planned.project()
+      const attempt = { projection, previousWire, submit: () => commit(attempt.wire) }
       const start = () => local.stream({ ...request, reasoningEffort: efforts.base })
-      const stream = bindProjection(start, { projection, commit })
-      return { stream, projection, commit }
+      const stream = bindProjection(start, attempt)
+      return { stream, projection, commit: attempt.submit }
     })
   }
 

@@ -34,7 +34,9 @@ if (stable) assert.ok(semver.gte(clock.version, '0.6.0'), 'Stable prefix verific
 assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true }),
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
 const projection = join(source, 'projection.js')
-const acrossTurns = existsSync(projection) && Number.isInteger((await import(pathToFileURL(projection).href)).maxCarriedSessions)
+const projectionExports = existsSync(projection) ? await import(pathToFileURL(projection).href) : {}
+const acrossTurns = Number.isInteger(projectionExports.maxCarriedSessions)
+const wireFork = stable && typeof projectionExports.reminderMarker === 'string'
 const sandbox = profileSandbox('probe')
 const { home: root, profile } = sandbox
 const cwd = join(root, 'checkout')
@@ -55,7 +57,8 @@ function replyItem(i, scenario, attempt, id) {
   })
   if (scenario) {
     if ((switches.has(scenario) || scenario === 'probe restrict' || /^probe (?:native )?carry (?:same|changed) first$/.test(scenario)) && attempt === 1 ||
-        scenario === 'probe hot' && attempt <= 2 || scenario === 'probe rewrite' && attempt <= 3) return invoke('clock_curr_time')
+        (scenario === 'probe hot' || /^probe (?:native )?deferred tool wire$/.test(scenario)) && attempt <= 2 ||
+        scenario === 'probe rewrite' && attempt <= 3) return invoke('clock_curr_time')
   } else if (i === 0 || (stable && i === 101)) return invoke('clock_curr_time')
   else if (stable && i === 102) return invoke('clock_sleep', { duration_ms: 1 })
   else if ([1, 13, 15, 18, 20, 21].includes(i) || (limits && i === 24)) {
@@ -178,7 +181,7 @@ async function launch(recover) {
     recover
       ? { id: 'task-clock', disabled: false, config: { provider: 'example', model, astraClock: 'local', legacyProvider: 'legacy', astraConfigurationUpdate: stable } }
       : { id: 'task-clock', disabled: false, config: { astraConfigurationUpdate: stable } },
-    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, prefixTrials, acrossTurns, exerciseSettings: !recover } }] },
+    { insert: [{ id: 'verify-astra', name: './probe.mjs', config: { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, prefixTrials, acrossTurns, wireFork, exerciseSettings: !recover } }] },
   ]
   writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch))
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -381,7 +384,7 @@ try {
       assert.equal(routeHeader, name.startsWith('native ') ? 'inherited' : 'transition')
       assert.equal(path, '/v1/responses')
       assert.equal(body.model, expectedModel)
-      assert.doesNotMatch(JSON.stringify(body), /dsh_task_clock_configuration_update/)
+      assert.doesNotMatch(JSON.stringify(body), /dsh_task_clock_(?:configuration_update|reminder)/)
       return body
     })
   }
@@ -414,9 +417,37 @@ try {
       const tools = [...retried.tools ?? [], ...retried.input.flatMap(item => item.tools ?? [])]
       assert.deepEqual(tools.filter(tool => tool.name.startsWith('clock_')).map(tool => tool.name), ['clock_curr_time'])
     }
+    const deferredRoutes = wireFork ? (skipInherited ? [''] : ['', 'native ']) : []
+    for (const prefix of deferredRoutes) {
+      const native = prefix !== ''
+      const bodies = cases(prefix + 'deferred tool wire', 3)
+      assert.deepEqual(bodies.map(body => body.reasoning.effort), ['medium', 'medium', native ? 'medium' : 'disabled'])
+      assert.deepEqual(bodies.map(body => body.input.filter(item => item.type === 'configuration_update')
+        .map(item => item.reasoning.effort)), [['disabled'], ['disabled'], native ? ['disabled'] : []])
+      const external = tool => tool.name === 'fixture_deferred_external'
+      assert.deepEqual(bodies.map(body => (body.tools ?? []).some(external)), [!native, false, false])
+      const calls = body => body.input.filter(item => item.type === 'function_call')
+      const results = body => body.input.filter(item => item.type === 'function_call_output')
+      assert.deepEqual(bodies.map(body => calls(body).map(item => item.name)), [[], ['clock_curr_time'], ['clock_curr_time', 'clock_curr_time']])
+      for (const body of bodies) assert.deepEqual(results(body).map(item => item.call_id), calls(body).map(item => item.call_id))
+      assert.equal(calls(bodies[1])[0].call_id, calls(bodies[2])[0].call_id)
+      assert.notEqual(calls(bodies[2])[0].call_id, calls(bodies[2])[1].call_id)
+      if (native) {
+        const [first, second, third] = bodies
+        assert.deepEqual(second.input.slice(0, first.input.length), first.input)
+        assert.deepEqual(third.input.slice(0, second.input.length), second.input)
+        const user = first.input.findIndex(item => item.role === 'user' && item.content[0]?.text === 'probe native deferred tool wire')
+        const activation = first.input.findIndex(item => item.type === 'additional_tools' && item.tools.some(external))
+        assert.ok(user >= 0 && activation > user)
+        assert.ok(second.input.slice(second.input.indexOf(results(second)[0]) + 1).some(item =>
+          item.role === 'developer' && typeof item.content === 'string' && item.content.includes('fixture_deferred_external')))
+      }
+      console.log(native ? 'native deferred tool wire: removal appended in history; all three requests stayed Stable.' :
+        'explicit deferred tool wire: removal changed the wire prefix; third request used Standard without retry.')
+    }
     const trialCases = trials.reduce((count, trial) => count + (trial.seed ? 3 : 2), 0)
     assert.equal(transitions.size, (skipInherited ? 9 : 13) + summaries + overrideCases + middlewareCases +
-      (boundaries ? 4 + trialCases : 0) + 4 * carryRoutes.length)
+      (boundaries ? 4 + trialCases : 0) + 4 * carryRoutes.length + deferredRoutes.length)
     if (!skipInherited) {
       const [compact] = cases('compaction', 1, 'other')
       const declared = [...compact.tools ?? [], ...compact.input.flatMap(item => item.tools ?? [])]

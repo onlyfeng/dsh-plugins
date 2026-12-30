@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  applyConfigurationUpdate, configurationUpdateMarker, maxProjectedReminders, projectPersistent,
+  applyConfigurationUpdate, configurationUpdateMarker, maxProjectedReminders, projectPersistent, reminderMarker,
 } from '../projection.js'
 
 const start = Date.UTC(2026, 11, 22)
@@ -100,7 +100,7 @@ test('a carried projection wins over a fresh anchor only for a matching next-tur
   assert.equal(replay.state.baseline, 'high')
   // Clock resolution or a fixed cap can yield the same UTC deadline twice.
   assert.match(replay.messages.at(-1).content[0].text, /^renewed:/)
-  assert.deepEqual(project(next, time, replay.state, options), replay)
+  assert.deepEqual(project(next, time, replay.state, options), { ...replay, replayed: false })
   for (const [history, now, change] of [
     [[message('rewritten'), next[1]], time, {}],
     [next, { ...time, time: iso(start - 1) }, {}],
@@ -140,7 +140,8 @@ test('reminder eviction retains the anchor and current renewed deadline', () => 
   assert.ok(previous.entries.some(entry => entry.deadline === iso(deadline)))
   const final = project(messages, { time: iso(start + 100_000), deadline: iso(deadline) }, previous)
   assert.match(final.messages.at(-1).content[0].text, /time:/)
-  assert.ok(final.messages.some(item => item.content[0].text.startsWith('renewed:') && item.content[0].text.endsWith(iso(deadline))))
+  assert.ok(final.messages.some(item => item.content[0].text.startsWith('renewed:') &&
+    item.content[0].text.endsWith(iso(deadline) + '\n' + reminderMarker)))
   assert.equal(final.messages.filter(item => item.content[0].text === configurationUpdateMarker).length, 1)
 })
 
@@ -190,7 +191,7 @@ test('rapid steps, multiple renewals and clock rollback do not move a switch or 
     assert.equal(result.messages[1].content[0].text, configurationUpdateMarker)
     assert.equal(result.state.entries.findLast(entry => entry.deadline).deadline, time.deadline)
     if (previous && previous.entries.length > result.state.entries.length) evictions++
-    assert.deepEqual(project(messages, time, result.state), result)
+    assert.deepEqual(project(messages, time, result.state), { ...result, compacted: false })
     previous = result.state
     messages.push(message('step ' + index))
   }

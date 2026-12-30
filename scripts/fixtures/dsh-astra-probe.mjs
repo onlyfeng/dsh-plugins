@@ -154,8 +154,55 @@ async function checkRewrite(ctx, path) {
   } finally { off(); await handle.dispose() }
 }
 
-async function switchCheck(ctx, boundaries, prefixTrials) {
+async function checkDeferredToolWire(ctx, path, prefix) {
+  const handle = await ctx.agents.create({
+    sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: { ...path, reasoningEffort: 'persistent' },
+  })
+  const { agent } = handle
+  const prompt = `probe ${prefix}deferred tool wire`
+  const tool = { name: 'fixture_deferred_external', description: 'External fixture tool',
+    parameters: { type: 'object', properties: {}, additionalProperties: false }, deferLoading: true }
+  const change = type => ({ role: 'developer', id: randomUUID(), source: { kind: 'tool-registry' },
+    content: [{ type, toolName: tool.name }] })
+  const add = change('tool-addition'), remove = change('tool-removal')
+  let sent = 0, previous, originalShape
+  const off = ctx.on('llm/stream', async function* (options, next) {
+    if (options.sessionId !== agent.session.id || options.purpose || options.reasoningEffort !== 'persistent') return yield* next()
+    sent++
+    const original = options.messages
+    const user = original.findIndex(item => item.role === 'user' && item.content[0]?.text === prompt)
+    assert.ok(user >= 0)
+    const messages = original.toSpliced(user + 1, 0, add)
+    if (sent > 1) {
+      // Keep the removal at the first tool result, so the third request also appends to the second.
+      const firstResult = original.findIndex(item => item.role === 'tool')
+      assert.ok(firstResult > user)
+      messages.splice(firstResult + 2, 0, remove)
+      assert.ok(messages.length > previous.length)
+      assert.deepEqual(messages.slice(0, previous.length), previous)
+    }
+    const tools = [...options.tools, tool]
+    const shape = { system: options.system, tools }
+    if (sent === 1) originalShape = shape
+    else assert.deepEqual(shape, originalShape)
+    previous = messages
+    const adapter = ctx.llm.adapters.get(path.provider).adapter
+    const prepared = await adapter.prepareCall(path.provider, path.model, options.signal)
+    yield* prepared.stream({ ...options, messages, tools })
+  })
+  try {
+    const events = await run(ctx, agent, prompt)
+    assert.equal(sent, 3)
+    assert.deepEqual(events.filter(e => e.type === 'tool/call').map(e => e.data.name), ['clock_curr_time', 'clock_curr_time'])
+    assert.equal(events.filter(e => e.type === 'tool/result').length, 2)
+    assert.ok(!events.some(e => e.type === 'llm/retry'))
+    assert.doesNotMatch(JSON.stringify(agent.session.deriveMessages()), /fixture_deferred_external|dsh_task_clock_reminder/)
+  } finally { off(); await handle.dispose() }
+}
+
+async function switchCheck(ctx, boundaries, prefixTrials, wireFork) {
   const path = { ...route, provider: 'transition' }
+  if (wireFork) await checkDeferredToolWire(ctx, path, '')
   if (boundaries) {
     for (const trial of prefixTrials) if (!trial.native) await comparePrefixes(ctx, path, trial)
     await checkRewrite(ctx, path)
@@ -452,7 +499,7 @@ async function checkStableBoundaries(ctx) {
   }
 }
 
-async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings, prefixTrials, acrossTurns }) {
+async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, staleExit, http2, stable, scopedTools, overrides, boundaries, exerciseSettings, prefixTrials, acrossTurns, wireFork }) {
   if (exerciseSettings && acrossTurns) await checkAcrossTurns(ctx, { ...route, provider: 'transition' }, '')
   if (boundaries && exerciseSettings && stable) await checkStableBoundaries(ctx)
   if (exerciseSettings && overrides) await checkOverrides(ctx, 'transition', '')
@@ -468,6 +515,7 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
     if (stable && boundaries) {
       for (const trial of prefixTrials) if (trial.native) await comparePrefixes(ctx, inherited, trial)
     }
+    if (wireFork) await checkDeferredToolWire(ctx, inherited, 'native ')
     if (stable) await checkReplay(ctx, { ...route, provider: 'openai' }, true)
     const handle = await ctx.agents.create({
       sessionId: randomUUID(), meta: { cwd: process.cwd() }, agentOptions: inherited,
@@ -510,7 +558,7 @@ async function verify(ctx, { sessionId, recover, limits, toggle, concurrency, st
       await run(ctx, handle.agent, 'inherited ordinary')
     } finally { await handle.dispose() }
   } else if (exerciseSettings) console.log('No inherited Astra catalog entry')
-  if (exerciseSettings && stable) await switchCheck(ctx, boundaries, prefixTrials)
+  if (exerciseSettings && stable) await switchCheck(ctx, boundaries, prefixTrials, wireFork)
   if (exerciseSettings && http2) await retryCheck(ctx)
   if (exerciseSettings) await settingsCheck(ctx)
   const info = await ctx.llm.resolveModelInfo(route.provider, route.model)

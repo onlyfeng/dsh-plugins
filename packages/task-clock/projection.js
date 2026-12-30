@@ -4,6 +4,7 @@ export const maxProjectedReminders = 64
 export const maxCarriedSessions = 512
 // A literal in the user's history must never become a control instruction.
 export const configurationUpdateMarker = '<dsh_task_clock_configuration_update:' + randomUUID() + '>'
+export const reminderMarker = '<dsh_task_clock_reminder:' + randomUUID() + '>'
 
 const update = text => ({
   role: 'developer', source: { kind: 'task-clock' }, content: [{ type: 'text', text }],
@@ -14,6 +15,8 @@ export function projectPersistent(input) {
   const { messages, time, turn, configurationUpdate, replayStandard, baseline, content } = input
   const fallback = () => ({
     messages: [...messages, update(content(false))],
+    replayed: false,
+    compacted: false,
     state: { turn, configurationUpdate: false },
   })
   const live = input.previous?.turn === turn ? input.previous : undefined
@@ -50,8 +53,10 @@ export function projectPersistent(input) {
   let entries = previous ? [...previous.entries] : []
   const renewed = !!previous && (newTurn || previous.deadline !== time.deadline)
   const last = entries.at(-1)
+  let compacted = false
   if (!previous || renewed || (messages.length > previous.length && time.time !== last.now)) {
     if (entries.length >= maxProjectedReminders) {
+      compacted = true
       const first = entries[0]
       // A new-task notice cancels any fixed limit printed in the first item.
       // A later rolling renewal cannot stand in for that notice.
@@ -69,13 +74,18 @@ export function projectPersistent(input) {
   const anchor = previous ? previous.anchor : input.anchor
   const result = []
   for (let at = 0, index = 0; at <= messages.length; at++) {
-    while (entries[index]?.at === at) result.push(update(entries[index++].content))
+    while (entries[index]?.at === at) {
+      const text = entries[index++].content
+      result.push(update(configurationUpdate ? text + '\n' + reminderMarker : text))
+    }
     // Switch directly before the original initiating user, not before a clock tick.
     if (configurationUpdate && at === anchor) result.push(update(configurationUpdateMarker))
     if (at < messages.length) result.push(messages[at])
   }
   return {
     messages: result,
+    replayed: newTurn,
+    compacted,
     state: {
       turn, anchor, length: messages.length, digest, deadline: time.deadline,
       configurationUpdate, baseline: previous ? previous.baseline : baseline, entries,
