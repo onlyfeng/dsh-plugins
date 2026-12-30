@@ -161,8 +161,8 @@ function recordSubmission(chain, previous, sent, matches) {
   const key = previous ?? chain
   const sibling = chain.submissions.get(key)
   const conflict = chain.protocol !== undefined && chain.protocol !== stable
-  const differs = stable && sibling && (!isDeepStrictEqual(sibling.state, sent.state) ||
-    sibling.wire?.digest !== sent.wire?.digest)
+  const differs = sibling && (!isDeepStrictEqual(sibling.state, sent.state) ||
+    sibling.wire?.body !== sent.wire?.body)
   if (chain.disputed || !matches || conflict || differs || sent.lineage?.disputed) {
     chain.disputed = true
     chain.lineage.disputed = true
@@ -170,7 +170,7 @@ function recordSubmission(chain, previous, sent, matches) {
     return false
   }
   chain.protocol = stable
-  if (stable && !sibling) chain.submissions.set(key, sent)
+  if (!sibling) chain.submissions.set(key, sent)
   return true
 }
 
@@ -463,7 +463,8 @@ export function applyAstra(ctx, config) {
       const chain = step.chain
       const previousProjection = projections.get(request.signal)
       const retained = previousProjection?.state.turn === step.turn ? previousProjection : undefined
-      const carried = step.carried?.lineage.disputed ? undefined : step.carried
+      // Unknown dispatch can resolve between admission and the first read.
+      const carried = step.carried?.lineage.disputed || step.carried?.lineage.unknown ? undefined : step.carried
       const completed = baselines.get(step.agent.session)?.get(routeKey(request))
       const baseline = completed && completed.route === efforts.route ? completed.reasoningEffort : efforts.preferred
       const stable = efforts.configurationUpdate === true
@@ -488,11 +489,22 @@ export function applyAstra(ctx, config) {
       // Share just an invalidation flag along real replays, not previous
       // turns' submission maps. A fresh anchor starts an independent lineage.
       const lineage = projected.replayed ? carried.lineage : chain.lineage
-      let submitted = false
+      let submitted = false, settled = false, unknown = false
+      const settle = possiblySent => {
+        if (settled) return
+        settled = true
+        if (submitted || !possiblySent) return
+        // Until a real replay is submitted, an unconfirmed candidate cannot
+        // affect its source. Resolving one callback clears only its own count.
+        unknown = true
+        chain.lineage.unknown = (chain.lineage.unknown ?? 0) + 1
+      }
       const commit = wire => {
         if (submitted) return
         submitted = true
-        if (!runtime.live || step.signal.aborted) return
+        if (unknown) chain.lineage.unknown--
+        if (!runtime.live) return
+        // Dispatch evidence survives cancellation, but cannot confirm a reply.
         const sent = { state: projected.state, wire, lineage }
         const matches = extendsWire(previousWire, wire, projected.compacted)
         const consistent = recordSubmission(chain, retained, sent, matches)
@@ -505,15 +517,18 @@ export function applyAstra(ctx, config) {
           active.confirmedProjection = undefined
           return
         }
-        if (active !== step || !step.started || step.attempt !== attempt) return
+        if (settled || step.signal.aborted || active !== step || !step.started || step.attempt !== attempt) return
         if (projections.get(request.signal) !== previousProjection) return
-        chain.lineage = lineage
+        if (chain.lineage !== lineage) {
+          if (chain.lineage.unknown) lineage.unknown = (lineage.unknown ?? 0) + chain.lineage.unknown
+          chain.lineage = lineage
+        }
         projections.set(request.signal, sent)
         step.submittedProjection = sent
       }
       if (!projected.state.configurationUpdate) {
         const system = [request.system, guidance].filter(Boolean).join('\n\n')
-        return { commit, projection: Object.freeze({ configurationUpdate: false }),
+        return { commit, settle, projection: Object.freeze({ configurationUpdate: false }),
           request: { ...request, system, messages: projected.messages } }
       }
       const projection = Object.freeze({
@@ -526,7 +541,7 @@ export function applyAstra(ctx, config) {
         deferredTools: Object.freeze(clocks.filter(tool => request.tools?.some(item => item.name === tool.name && item.deferLoading) &&
           declared(request, tool.name)).map(tool => tool.name)),
       })
-      return { commit, projection, previousWire, request: { ...request, messages: projected.messages } }
+      return { commit, settle, projection, previousWire, request: { ...request, messages: projected.messages } }
     },
   }
   // DSH checks conflicts and validates allow lists against the unscoped

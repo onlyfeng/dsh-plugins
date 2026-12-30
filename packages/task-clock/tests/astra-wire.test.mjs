@@ -33,6 +33,15 @@ test('the full wire and eviction skeleton both bind all request fields, includin
   assert.equal(extendsWire(prior, undefined, false), false)
 })
 
+test('whole-body evidence sees sampling changes without changing the prefix digest', () => {
+  const prior = measure(body).wire
+  const changed = measure({ ...body, temperature: 0.3 }, prior).wire
+  assert.equal(extendsWire(prior, changed, false), true)
+  assert.notEqual(changed.body, prior.body)
+  const untagged = { ...body, input: body.input.with(3, developer('clock-1')) }
+  assert.equal(measure(untagged, prior).wire.body, prior.body)
+})
+
 test('only real reminder eviction may rewrite the full prefix, and never the switch or any tool item', () => {
   const prior = measure(body).wire
   const input = [switchItem, declaration('clock'), user('go'), declaration('later'), user('more'), developer(tag('clock-2'))]

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { applyConfigurationUpdate } from './projection.js'
-import { measureWire } from './astra-wire.js'
+import { bodyDigest, measureWire } from './astra-wire.js'
 
 const requestProjection = new AsyncLocalStorage()
 const updatePositions = new WeakMap()
@@ -156,15 +156,31 @@ function bindProjection(start, attempt) {
 }
 
 async function* persistentStream(begin) {
-  const { stream, projection, commit } = begin()
+  const { start, attempt, settle } = begin()
+  let terminal = false, ended = false
+  try {
+    yield* relayPersistent(bindProjection(start, attempt), attempt, () => { terminal = true })
+    ended = true
+  } catch (error) {
+    ended = true
+    throw error
+  } finally {
+    // A valid serialized body can have reached fetch even without a response.
+    // Also keep an early consumer close distinct from a known preflight failure.
+    settle(attempt.payloadReady || (!ended && !terminal))
+  }
+}
+
+async function* relayPersistent(stream, { projection, submit }, close) {
   const stable = projection.configurationUpdate
   for await (const chunk of stream) {
+    if (chunk.type === 'finish') close()
     const reason = chunk.type === 'finish' && chunk.reason
     const failure = reason?.kind === 'error' && reason.failure
     // pi-ai can emit usage and an error or abort for a failure before fetch.
     const unsuccessful = reason?.kind === 'error' || reason?.kind === 'aborted'
     if (chunk.type !== 'usage' && (!unsuccessful || reason.failure?.status !== undefined ||
-        reason.failure?.requestId !== undefined)) commit()
+        reason.failure?.requestId !== undefined)) submit()
     const code = streamFailureCode(failure)
     if (code) {
       yield { ...chunk, reason: { ...reason, failure: { ...failure, code } } }
@@ -205,7 +221,14 @@ function view(base, profile, model, level, wire, stable = false) {
       const { projection, submit } = attempt
       // A 200 response followed by a stream error may have no status or request id on its finish chunk.
       const onResponse = (...args) => { submit(); return options?.onResponse?.(...args) }
-      if (!stable) return streamSimple.call(profile.piProvider, resolved, context, { ...options, onResponse })
+      if (!stable) return streamSimple.call(profile.piProvider, resolved, context, { ...options, onResponse,
+        async onPayload(body, resolvedModel) {
+          const next = await options?.onPayload?.(body, resolvedModel)
+          attempt.wire = { body: bodyDigest(next ?? body) }
+          attempt.payloadReady = true
+          return next
+        },
+      })
       // On native routes pi-ai owns both the ordinary wire baseline and
       // in-history fixed efforts. Only its final switch is ours to reposition.
       const native = projection.configurationUpdate && nativeEffort
@@ -220,15 +243,18 @@ function view(base, profile, model, level, wire, stable = false) {
         async onPayload(body, resolvedModel) {
           const next = await onPayload?.(body, resolvedModel)
           const payload = applyConfigurationUpdate(next ?? body, projection, native)
-          if (projection.configurationUpdate) {
-            // Native serialization can insert or remove tools and effort changes.
-            // Only diagnose a gateway error at our final wire position.
-            updatePositions.set(projection, payload.input.findLastIndex(item => item?.type === 'configuration_update'))
-            const measured = measureWire(payload, projection.reminders, attempt.previousWire)
-            attempt.wire = measured.wire
-            return measured.payload
+          if (!projection.configurationUpdate) {
+            attempt.wire = { body: bodyDigest(payload) }
+            attempt.payloadReady = true
+            return payload
           }
-          return payload
+          // Native serialization can insert or remove tools and effort changes.
+          // Only diagnose a gateway error at our final wire position.
+          const measured = measureWire(payload, projection.reminders, attempt.previousWire)
+          updatePositions.set(projection, payload.input.findLastIndex(item => item?.type === 'configuration_update'))
+          attempt.wire = measured.wire
+          attempt.payloadReady = true
+          return measured.payload
         },
       })
     }
@@ -317,11 +343,10 @@ export function decorate(base, config, runtime) {
       if (efforts.configurationUpdate && efforts.route !== current.route) {
         throw new Error('Astra Persistent route changed. Prepare a new request.')
       }
-      const { request, projection, previousWire, commit } = planned.project()
+      const { request, projection, previousWire, commit, settle } = planned.project()
       const attempt = { projection, previousWire, submit: () => commit(attempt.wire) }
       const start = () => local.stream({ ...request, reasoningEffort: efforts.base })
-      const stream = bindProjection(start, attempt)
-      return { stream, projection, commit: attempt.submit }
+      return { start, attempt, settle }
     })
   }
 

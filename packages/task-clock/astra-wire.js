@@ -70,12 +70,16 @@ export function measureWire(body, reminders, previous) {
   return {
     payload,
     wire: {
+      body: bodyDigest(payload),
       length, digest, prefix: length === previous?.length ? digest : prefix,
       skeletonLength: kept, skeleton: skeletonDigest,
       skeletonPrefix: kept === previous?.skeletonLength ? skeletonDigest : skeletonPrefix,
     },
   }
 }
+
+// Siblings are complete sends, not prefixes: include every serialized field.
+export const bodyDigest = payload => createHash('sha256').update(JSON.stringify(payload)).digest('hex')
 
 export function extendsWire(previous, wire, compacted) {
   if (!previous) return true
