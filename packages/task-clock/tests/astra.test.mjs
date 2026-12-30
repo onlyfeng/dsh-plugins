@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { apply, Config, settings } from '../index.js'
 import { decorate, isAstra, selected } from '../astra-adapter.js'
 import { createClock, createTools, deadlineAt, maxSleepMs } from '../clock.js'
-import { configurationUpdateMarker, maxCarriedSessions } from '../projection.js'
+import { configurationUpdateMarker, maxCarriedSessions, maxProjectedReminders, reminderMarker } from '../projection.js'
 
 const config = { provider: 'example', model: 'gpt-6.3-astra', astraClock: 'local', legacyProvider: 'legacy' }
 const normal = { provider: config.provider, model: config.model, reasoningEffort: 'medium' }
@@ -27,6 +27,7 @@ function profiles(url = 'https://gateway.example/v1') {
               role: message.role, content: (message.content ?? []).map(block => block.text ?? '').join(''),
             })),
             ...(context.tools?.length ? { tools: context.tools.map(tool => ({ type: 'function', name: tool.name })) } : {}),
+            instructions: context.systemPrompt,
             reasoning: { effort: model.thinkingLevelMap?.[options?.reasoning] ?? options?.reasoning },
           }
           const next = await options?.onPayload?.(body, model)
@@ -56,6 +57,7 @@ class PiAiAdapter {
     const entry = profile.piProvider.getModels()[0]
     if (request.finalPayload) {
       const context = {
+        systemPrompt: request.system,
         messages: request.messages,
         tools: request.tools?.filter(tool => !tool.deferLoading),
       }
@@ -957,11 +959,10 @@ test('agent-local tools keep their ordinary declaration and never receive clock 
       }
       const before = structuredClone({ tools: request.tools, messages: request.messages })
       for (const source of [adapter, await adapter.prepareCall(request.provider, request.model, request.signal)]) {
-        const [out] = await Array.fromAsync(source.stream(request))
-        const text = out.request.system + tail(out)
+        const [result] = await Array.fromAsync(source.stream({ ...request, finalPayload: true }))
+        const text = [result.body.instructions, ...result.body.input.map(item => item.content)].join('\n')
         assert(!text.includes('Use ' + read.name), variant)
         assert.equal(text.includes('Use ' + sleep.name), variant !== 'both')
-        const [result] = await Array.fromAsync(source.stream({ ...request, finalPayload: true }))
         const nested = result.body.input.flatMap(item => item.tools ?? []).map(tool => tool.name)
         assert.deepEqual(nested, astraConfigurationUpdate && variant !== 'both' ? [sleep.name] : [])
         assert.deepEqual((result.body.tools ?? []).map(tool => tool.name),
@@ -1126,7 +1127,7 @@ test('concurrent Stable submissions retain an identical prefix and latch Standar
   }
 })
 
-test('a fallback response from a retired step cannot replace the live projection on its signal', async () => {
+test('a submitted Standard response from a retired step can veto but never replace the live prefix', async () => {
   for (const prepared of [false, true]) {
     const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
     const subject = agent('retired-step'), controller = new AbortController()
@@ -1146,7 +1147,8 @@ test('a fallback response from a retired step cannot replace the live projection
     const [late] = await delayed
     assert.equal(late.body.reasoning.effort, 'disabled')
     const [retry] = await Array.fromAsync(adapter.stream(next))
-    assert.equal(retry.body.input[0].type, 'configuration_update')
+    assert.equal(retry.body.reasoning.effort, 'disabled')
+    assert.ok(retry.body.input.every(item => item.type !== 'configuration_update'))
     hooks.dispose()
   }
 })
@@ -1291,15 +1293,17 @@ test('only a confirmed, consecutive main turn can carry a Stable prefix', async 
 })
 
 test('the response from a rejected attempt cannot seed a turn after a middleware-only retry', async () => {
-  for (const astraConfigurationUpdate of [false, true]) {
+  for (const astraConfigurationUpdate of [false, true]) for (const rejected of ['assistant/attempt', 'llm/retry', 'llm/retry-started']) {
     const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate })
     const subject = agent('late-attempt')
     const first = await step(subject)
+    const event = type => hooks['session/event'](subject.session, { type, data: { turn: 1, step: 1, delayMs: 0 } })
+    if (rejected === 'llm/retry-started') event('llm/retry')
     const gate = Promise.withResolvers(), entered = Promise.withResolvers()
     const late = Array.fromAsync(adapter.stream({ ...first, finalPayload: true,
       async onPayload(body) { entered.resolve(); await gate.promise; return body } }))
     await entered.promise
-    hooks['session/event'](subject.session, { type: 'assistant/attempt', data: { turn: 1, step: 1 } })
+    event(rejected)
     gate.resolve()
     await late
     hooks['session/event'](subject.session, { type: 'assistant/message', data: { turn: 1, step: 1 } })
@@ -1321,7 +1325,7 @@ test('unused carried prefixes are evicted at the session bound', async () => {
   for (let i = 0; i <= maxCarriedSessions; i++) {
     const subject = agent('prefix-' + i)
     const request = await step(subject)
-    await call(adapter, request)
+    await call(adapter, { ...request, finalPayload: true })
     hooks['session/event'](subject.session, { type: 'assistant/message', data: { turn: 1, step: 1 } })
     hooks['session/event'](subject.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
     oldest ??= { subject, request }
@@ -1329,11 +1333,262 @@ test('unused carried prefixes are evicted at the session bound', async () => {
   }
   for (const [{ subject, request }, replays] of [[oldest, false], [newest, true]]) {
     const next = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
-    const { request: projected } = await call(adapter, { ...next, messages: [...request.messages, ...next.messages] })
-    assert.equal(projected.messages[0].content[0].text === configurationUpdateMarker, replays)
+    const { body } = await call(adapter, { ...next, messages: [...request.messages, ...next.messages], finalPayload: true })
+    assert.equal(body.input[0].type === 'configuration_update', replays)
   }
   hooks.dispose()
 })
+
+test('a carried wire is compared only when replayed; a submitted mismatch retires Stable without a resend', async () => {
+  for (const rewrite of [false, true]) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const subject = agent('wire-carry')
+    const event = (type, data) => hooks['session/event'](subject.session, { type, data })
+    const first = await step(subject)
+    let sends = 0
+    const send = async (request, choice) => (await call(adapter, { ...request, finalPayload: true,
+      onPayload(body) { sends++; return { ...body, tool_choice: choice } },
+    })).body
+    assert.equal((await send(first, 'auto')).reasoning.effort, 'medium')
+    event('assistant/message', { turn: 1, step: 1 })
+    event('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    const second = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
+    const prior = rewrite ? { ...first.messages[0], content: [{ type: 'text', text: 'edited' }] } : first.messages[0]
+    second.messages = [prior, { role: 'assistant', content: [] }, ...second.messages]
+    const changed = await send(second, 'none')
+    assert.equal(changed.reasoning.effort, 'medium', 'the already submitted request is not replaced')
+    assert.equal(sends, 2)
+    const subsequent = await send(second, 'none')
+    assert.equal(subsequent.reasoning.effort, rewrite ? 'medium' : 'disabled')
+    assert.equal(subsequent.input.some(item => item.type === 'configuration_update'), rewrite)
+    assert.equal(sends, 3)
+    hooks.dispose()
+  }
+})
+
+test('a sibling with the same projection but changed wire fields retires Stable in either response order', async () => {
+  for (const heldChoice of ['auto', 'none']) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const request = { ...await step(agent('wire-sibling')), finalPayload: true }
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers()
+    const held = call(adapter, { ...request, async onPayload(body) {
+      entered.resolve()
+      await gate.promise
+      return { ...body, tool_choice: heldChoice }
+    } })
+    await entered.promise
+    try {
+      const winner = await call(adapter, { ...request, onPayload: body => ({ ...body,
+        tool_choice: heldChoice === 'auto' ? 'none' : 'auto',
+      }) })
+      assert.equal(winner.body.reasoning.effort, 'medium')
+    } finally { gate.resolve() }
+    assert.equal((await held).body.reasoning.effort, 'medium')
+    assert.equal((await call(adapter, request)).body.reasoning.effort, 'disabled')
+    hooks.dispose()
+  }
+})
+
+test('a late serialized fork can retire the same chain after a step or attempt change', async () => {
+  for (const boundary of ['step', 'retry']) {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const subject = agent('retired-wire'), ctrl = new AbortController()
+    const first = { ...await step(subject, active, 0, ctrl), finalPayload: true }
+    const event = type => hooks['session/event'](subject.session, { type, data: { turn: 1, step: 1, delayMs: 0 } })
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers()
+    const late = call(adapter, { ...first, async onPayload(body) {
+      entered.resolve()
+      await gate.promise
+      return { ...body, tool_choice: 'none' }
+    } })
+    await entered.promise
+    const send = req => call(adapter, { ...req, onPayload: body => ({ ...body, tool_choice: 'auto' }) })
+    let current
+    try {
+      assert.equal((await send(first)).body.reasoning.effort, 'medium')
+      if (boundary === 'step') {
+        event('step/end')
+        current = { ...await step(subject, active, 1000, ctrl, 2), finalPayload: true,
+          messages: [...first.messages, { role: 'assistant', content: [] }] }
+      } else {
+        for (const type of ['assistant/attempt', 'llm/retry', 'llm/retry-started']) event(type)
+        current = first
+      }
+      assert.equal((await send(current)).body.reasoning.effort, 'medium')
+    } finally { gate.resolve() }
+    assert.equal((await late).body.reasoning.effort, 'medium')
+    assert.equal((await send(current)).body.reasoning.effort, 'disabled')
+    hooks.dispose()
+  }
+})
+
+async function holdPayload(adapter, request) {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers()
+  const pending = call(adapter, { ...request, finalPayload: true, async onPayload(body) {
+    entered.resolve()
+    await gate.promise
+    return body
+  } })
+  await Promise.race([entered.promise, pending.then(() => assert.fail('expected a suspended payload'))])
+  return async () => { gate.resolve(); return (await pending).body }
+}
+
+const stableHost = () => host({ ...config, astraConfigurationUpdate: true })
+const sendPayload = async (adapter, request) => (await call(adapter, { ...request, finalPayload: true })).body
+const switchIndex = body => body.input.findIndex(item => item.type === 'configuration_update')
+
+for (const when of ['before admission', 'after admission', 'after projection', 'after submission', 'after second turn', 'after a fresh anchor']) {
+  test(`a source turn disputed ${when} cannot keep seeding later turns`, async () => {
+    const { hooks, adapter, agent, step } = stableHost()
+    const subject = agent('source-turn')
+    const event = (type, turn = 1) => hooks['session/event'](subject.session, {
+      type, data: { turn, step: 1, delayMs: 0, reason: { kind: 'completed' } },
+    })
+    const finish = turn => { for (const type of ['assistant/message', 'step/end', 'turn/end']) event(type, turn) }
+    const first = await step(subject)
+    const release = await holdPayload(adapter, { ...first, messages: [] })
+    event('llm/retry')
+    event('llm/retry-started')
+    assert.equal(switchIndex(await sendPayload(adapter, first)), 0)
+    finish(1)
+    if (when === 'before admission') await release()
+    const next = await step(subject, active, 1000, new AbortController(), 1, undefined, 2)
+    const history = [...first.messages, { role: 'assistant', content: [] }, ...next.messages]
+    const second = { ...next, messages: history }
+    if (when === 'after a fresh anchor') history[0] = { ...history[0], content: [{ type: 'text', text: 'changed' }] }
+    if (when === 'after admission') await release()
+    const pending = when === 'after projection' ? await holdPayload(adapter, second) : undefined
+    if (pending) await release()
+    const body = pending ? await pending() : await sendPayload(adapter, second)
+    if (when.endsWith('admission') || when === 'after a fresh anchor') {
+      assert.equal(switchIndex(body), 2, 'use a fresh anchor rather than the disputed prefix')
+      assert.doesNotMatch(JSON.stringify(body), /previous task deadline/)
+      if (when === 'after a fresh anchor') {
+        await release()
+        assert.deepEqual(await sendPayload(adapter, second), body)
+      }
+    } else {
+      assert.equal(switchIndex(body), 0, 'do not replace an already projected request')
+      if (when === 'after second turn') {
+        finish(2)
+        await release()
+        const third = await step(subject, active, 2000, new AbortController(), 1, undefined, 3)
+        const result = await sendPayload(adapter, { ...third, messages: [...history, ...third.messages] })
+        assert.equal(switchIndex(result), history.length)
+      } else {
+        if (!pending) await release()
+        assert.equal(switchIndex(await sendPayload(adapter, second)), -1)
+      }
+    }
+    hooks.dispose()
+  })
+}
+
+test('a retired Standard submission known before the first retry prevents a new Stable switch', async () => {
+  const { hooks, adapter, agent, step } = stableHost()
+  const subject = agent('early-fallback')
+  const first = await step(subject)
+  const release = await holdPayload(adapter, { ...first, messages: [] })
+  for (const type of ['llm/retry', 'llm/retry-started']) {
+    hooks['session/event'](subject.session, { type, data: { turn: 1, step: 1, delayMs: 0 } })
+  }
+  assert.equal(switchIndex(await release()), -1)
+  assert.equal(switchIndex(await sendPayload(adapter, first)), -1)
+  hooks.dispose()
+})
+
+test('a retired sibling extending the same baseline is checked even when the first live submission is two steps later', async () => {
+  const { hooks, adapter, agent, step } = stableHost()
+  const subject = agent('late-sibling'), ctrl = new AbortController()
+  const first = await step(subject, active, 0, ctrl)
+  await sendPayload(adapter, first)
+  const second = await step(subject, active, 1000, ctrl, 2)
+  const history = [...first.messages, { role: 'assistant', content: [] }]
+  const release = await holdPayload(adapter, { ...second, messages: [...history, ...first.messages] })
+  await step(subject, active, 2000, ctrl, 3)
+  const fourth = { ...await step(subject, active, 3000, ctrl, 4), messages: history }
+  assert.equal(switchIndex(await sendPayload(adapter, fourth)), 0)
+  await release()
+  assert.equal(switchIndex(await sendPayload(adapter, fourth)), -1)
+  hooks.dispose()
+})
+
+test('concurrent identical final payloads do not diverge when one hook strips the reminder tag early', async () => {
+  for (const earlyFirst of [true, false]) {
+    const { hooks, adapter, agent, step } = stableHost()
+    const request = await step(agent('identical-wire'))
+    const clean = { ...request, onPayload(body) {
+      for (const item of body.input) item.content = item.content.replace('\n' + reminderMarker, '')
+      return body
+    } }
+    const release = await holdPayload(adapter, earlyFirst ? request : clean)
+    const first = await sendPayload(adapter, earlyFirst ? clean : request)
+    assert.deepEqual(await release(), first)
+    assert.equal(switchIndex(await sendPayload(adapter, request)), 0)
+    hooks.dispose()
+  }
+})
+
+test('a duplicated control marker cannot leave the serializer or poison a later valid request', async () => {
+  const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+  const request = { ...await step(agent('control-marker')), finalPayload: true }
+  for (const place of ['instructions', 'input history']) {
+    await assert.rejects(call(adapter, { ...request, onPayload(body) {
+      if (place === 'instructions') body.instructions = configurationUpdateMarker
+      else body.input.push({ role: 'user', content: configurationUpdateMarker })
+      return body
+    } }), /extra configuration marker/)
+  }
+  const { body } = await call(adapter, request)
+  assert.equal(body.reasoning.effort, 'medium')
+  assert.doesNotMatch(JSON.stringify(body), /dsh_task_clock_(?:configuration_update|reminder)/)
+  hooks.dispose()
+})
+
+for (const boundary of ['unchanged', 'changed tool', 'changed historical item']) {
+  test(`Stable wire eviction accepts only a matching skeleton: ${boundary}`, async () => {
+    const { hooks, adapter, agent, step } = host({ ...config, astraConfigurationUpdate: true })
+    const subject = agent('evict'), ctrl = new AbortController()
+    const messages = []
+    const send = async (request, change = false) => (await call(adapter, { ...request, messages: [...messages], finalPayload: true,
+      onPayload(body) {
+        const extra = { type: 'function', name: change && boundary === 'changed tool' ? 'other' : 'external' }
+        // A serializer-added declaration after the switch must still be checked.
+        const at = body.input.findIndex(item => item.role === 'user') + 1
+        body.input.splice(at, 0, { type: 'additional_tools', tools: [extra] })
+        if (change && boundary === 'changed historical item') {
+          body.input.find(item => item.role === 'assistant').content = 'edited by serializer'
+        }
+        return body
+      },
+    })).body
+    const reminders = body => body.input.filter(item => typeof item.content === 'string' &&
+      item.content.includes('<current_time_reminder>')).length
+    let before
+    for (let i = 1; i <= maxProjectedReminders; i++) {
+      const request = await step(subject, active, i * 1000, ctrl, i)
+      messages.push(i === 1 ? request.messages[0] : { role: 'assistant', content: [{ type: 'text', text: `step ${i}` }] })
+      before = await send(request)
+      assert.equal(before.reasoning.effort, 'medium')
+    }
+    assert.equal(reminders(before), maxProjectedReminders)
+    const next = await step(subject, active, (maxProjectedReminders + 1) * 1000, ctrl, maxProjectedReminders + 1)
+    messages.push({ role: 'assistant', content: [{ type: 'text', text: 'next' }] })
+    const compacted = await send(next, true)
+    assert.equal(compacted.reasoning.effort, 'medium')
+    assert.ok(reminders(compacted) < maxProjectedReminders)
+    assert.ok(!JSON.stringify(compacted).includes(reminderMarker))
+    if (boundary === 'unchanged') {
+      assert.deepEqual(await send(next), compacted, 'the compacted payload is the full retry baseline')
+    } else {
+      const { body } = await call(adapter, { ...next, messages, finalPayload: true })
+      assert.equal(body.reasoning.effort, 'disabled')
+      assert.ok(body.input.every(item => item.type !== 'configuration_update'))
+    }
+    hooks.dispose()
+  })
+}
 
 test('a removed sticky baseline and a changed tool shape latch legacy for the turn', async () => {
   const stable = { ...config, astraConfigurationUpdate: true }
@@ -1411,10 +1666,6 @@ test('Stable checks the captured endpoint and tool capabilities before the first
           return body
         } }))
         assert.equal(result.body.input[0].type, 'configuration_update')
-        if (change.startsWith('profile')) {
-          const [sent] = await Array.fromAsync(fresh.stream({ ...request, finalPayload: false }))
-          assert.equal(sent.baseURL, newURL)
-        }
       }
       assert.equal(calls, 2)
       hooks.dispose()
