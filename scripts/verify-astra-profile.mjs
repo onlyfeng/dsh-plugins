@@ -35,6 +35,7 @@ assert.ok(semver.satisfies(version, clock.engines.dsh, { includePrerelease: true
   `Task clock ${clock.version} requires DSH ${clock.engines.dsh}, found ${version}`)
 const projection = join(source, 'projection.js')
 const projectionExports = existsSync(projection) ? await import(pathToFileURL(projection).href) : {}
+const splitBudget = typeof projectionExports.tagProjectedReminder === 'function'
 const acrossTurns = Number.isInteger(projectionExports.maxCarriedSessions)
 const wireFork = stable && typeof projectionExports.reminderMarker === 'string'
 const sandbox = profileSandbox('probe')
@@ -249,7 +250,8 @@ try {
     const [persistent, ordinary] = inherited.map(request => request.body)
     assert.equal(persistent.reasoning.effort, 'disabled')
     assert.equal(persistent.input.some(item => item.type === 'configuration_update'), false)
-    assert.match(JSON.stringify(persistent.input.at(-1)), /<persistent_mode>/)
+    assert.match(JSON.stringify([persistent.instructions, ...persistent.input]), /<persistent_mode>/)
+    assert.match(JSON.stringify(persistent.input.at(-1)), /<current_time_reminder>/)
     assert.doesNotMatch(JSON.stringify(ordinary.input), /<persistent_mode>/)
     assert.equal(ordinary.reasoning.effort, 'medium')
   }
@@ -295,6 +297,10 @@ try {
       assert.equal(configurations[0].reasoning.effort, 'disabled')
       const at = body.input.indexOf(configurations[0])
       assert.equal(body.input[at + 1], additional[0])
+      if (splitBudget) {
+        assert.equal(body.input[at - 1].role, 'developer')
+        assert.match(body.input[at - 1].content, /<developer_instructions>/)
+      }
       assert.equal(body.input[at + 2].role, 'user')
       assert.equal(body.input.slice(0, at).some(item =>
         item.type === 'function_call' && item.name?.startsWith('clock_')), false)
@@ -306,8 +312,9 @@ try {
         `request ${i}: unexpected tail ${tail.role ?? tail.type}`)
     }
     assert.doesNotMatch(JSON.stringify(body), /astraMaxDurationMs|expiresAt/)
-    assert.match(latest, /<current_time_reminder>/)
-    const deadline = /The task deadline is (.+Z)\./.exec(latest)?.[1]
+    const tick = clockText.findLast(text => text.includes('<current_time_reminder>'))
+    assert.ok(tick, `request ${i}: current time`)
+    const deadline = /The task deadline is (.+? UTC|\S+Z)\./.exec(latest)?.[1]
     assert.ok(deadline)
     return deadline
   })
@@ -389,7 +396,7 @@ try {
     })
   }
   const carryRoutes = acrossTurns ? (skipInherited ? [''] : ['', 'native ']) : []
-  for (const prefix of carryRoutes) verifyAcrossTurns(cases, prefix, stable)
+  for (const prefix of carryRoutes) verifyAcrossTurns(cases, prefix, stable, splitBudget)
   if (stable) {
     const [failed] = cases('failed', 1)
     const [implicit] = cases('implicit', 1)
@@ -409,7 +416,7 @@ try {
     }
     const trials = prefixTrials.filter(trial => !trial.native || !skipInherited)
     if (boundaries) {
-      for (const trial of trials) verifyPrefixTrial(cases, trial, acrossTurns)
+      for (const trial of trials) verifyPrefixTrial(cases, trial, acrossTurns, splitBudget)
       verifyRewrite(cases)
       cases('indexed refusal', 1)
       const [retried] = cases('stable boundaries', 1)
@@ -509,12 +516,28 @@ try {
     }
   }
   assert.equal(deadlines[13], deadlines[14])
-  assert.notEqual(deadlines[14], deadlines[15])
   assert.equal(new Set(deadlines.slice(20, 23)).size, 1)
-  assert.notEqual(deadlines[22], deadlines[23])
+  // Rolling deadlines are displayed to whole seconds, so two new tasks can
+  // legitimately show the same instant. Require a fresh budget item after the
+  // previous request instead of comparing only the rendered timestamps.
+  const newTask = i => {
+    const before = requests[i - 1].body.input.length
+    const added = requests[i].body.input.slice(before)
+    const budget = added.find(item => typeof item.content === 'string' && item.content.includes('The task deadline is '))
+    assert.ok(budget, `request ${i}: new task did not declare its own budget`)
+    assert.ok(Date.parse(deadlines[i]) >= Date.parse(deadlines[i - 1]), `request ${i}: deadline went backwards`)
+  }
   const recovery = toggle ? deadlines.slice(0, -4) : deadlines
   assert.equal(recovery.at(-3), recovery.at(-2))
-  assert.notEqual(recovery.at(-1), recovery.at(-2))
+  if (splitBudget) {
+    newTask(15)
+    newTask(23)
+    newTask(recovery.length - 1)
+  } else {
+    assert.notEqual(deadlines[14], deadlines[15])
+    assert.notEqual(deadlines[22], deadlines[23])
+    assert.notEqual(recovery.at(-1), recovery.at(-2))
+  }
   const total = requests.length + inherited.length + failedAttempts.length + Number(!!throttled) + Number(!!disconnected) +
     [...transitions.values()].reduce((count, group) => count + group.length, 0)
   console.log('Astra ' + (stable ? 'stable prefix' : 'standard protocol') + ' verified with DSH ' + version +

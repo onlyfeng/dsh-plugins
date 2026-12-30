@@ -5,6 +5,12 @@ export const maxCarriedSessions = 512
 // A literal in the user's history must never become a control instruction.
 export const configurationUpdateMarker = '<dsh_task_clock_configuration_update:' + randomUUID() + '>'
 export const reminderMarker = '<dsh_task_clock_reminder:' + randomUUID() + '>'
+export const reminderTagPrefix = reminderMarker.slice(0, -1)
+const reminderTags = new RegExp('(?:\n)?' + reminderTagPrefix + '(?::[0-9]+:[01])?>', 'g')
+export const stripReminderTags = text => text.replace(reminderTags, '')
+// Use a deterministic occurrence ID so two same-second reminders are distinct
+// for ownership checks, while retries serialize the same clean request.
+export const tagProjectedReminder = (text, ordinal, part) => text + '\n' + reminderTagPrefix + ':' + ordinal + ':' + part + '>'
 
 const update = text => ({
   role: 'developer', source: { kind: 'task-clock' }, content: [{ type: 'text', text }],
@@ -12,9 +18,9 @@ const update = text => ({
 const record = value => value && typeof value === 'object' && !Array.isArray(value)
 
 export function projectPersistent(input) {
-  const { messages, time, turn, configurationUpdate, replayStandard, baseline, content } = input
+  const { messages, time, turn, configurationUpdate, replayStandard, baseline, budget, tick } = input
   const fallback = () => ({
-    messages: [...messages, update(content(false))],
+    messages: [...messages, update(budget(false, false) + '\n' + tick)],
     replayed: false,
     compacted: false,
     state: { turn, configurationUpdate: false },
@@ -64,21 +70,34 @@ export function projectPersistent(input) {
       const current = !renewed && entries.findLast(entry => entry.deadline === time.deadline)
       entries = entries.filter(entry => entry === first || entry === boundary || entry === current)
     }
+    const first = !previous
+    const reminders = []
+    const at = first || renewed ? input.userPosition : -1
+    // Never insert a new budget into a replayed prefix. Recovery, mid-turn
+    // activation and rolling renewals without an initiating user stay at tail.
+    const anchored = Number.isInteger(at) && at >= (previous?.length ?? 0) && messages[at]?.role === 'user'
+    if (first && input.guidance) reminders.push(input.guidance)
+    if (first || renewed) reminders.push(budget(renewed, newTurn))
+    const notice = reminders.join('\n\n')
     entries.push({
-      at: messages.length, now: time.time, content: content(renewed, !entries.length, newTurn),
-      ...(!entries.length || renewed ? { deadline: time.deadline } : {}),
+      at: messages.length, now: time.time, ordinal: (last?.ordinal ?? 0) + 1,
+      ...(anchored ? { before: at, reminders: [notice, tick] } : { reminders: [[notice, tick].filter(Boolean).join('\n')] }),
+      ...(first || renewed ? { deadline: time.deadline } : {}),
       ...(newTurn ? { newTurn } : {}),
     })
   }
 
   const anchor = previous ? previous.anchor : input.anchor
   const result = []
+  const wireReminder = (entry, index) => configurationUpdate
+    ? tagProjectedReminder(entry.reminders[index], entry.ordinal, index) : entry.reminders[index]
   for (let at = 0, index = 0; at <= messages.length; at++) {
     while (entries[index]?.at === at) {
-      const text = entries[index++].content
-      result.push(update(configurationUpdate ? text + '\n' + reminderMarker : text))
+      const entry = entries[index++]
+      result.push(update(wireReminder(entry, entry.reminders.length - 1)))
     }
-    // Switch directly before the original initiating user, not before a clock tick.
+    if (entries[index]?.before === at) result.push(update(wireReminder(entries[index], 0)))
+    // Keep the protocol switch and tool declarations adjacent to the user.
     if (configurationUpdate && at === anchor) result.push(update(configurationUpdateMarker))
     if (at < messages.length) result.push(messages[at])
   }
@@ -86,6 +105,7 @@ export function projectPersistent(input) {
     messages: result,
     replayed: newTurn,
     compacted,
+    reminders: configurationUpdate ? entries.flatMap(entry => entry.reminders.map((_, i) => wireReminder(entry, i))) : [],
     state: {
       turn, anchor, length: messages.length, digest, deadline: time.deadline,
       configurationUpdate, baseline: previous ? previous.baseline : baseline, entries,

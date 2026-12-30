@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { extendsWire, measureWire } from '../astra-wire.js'
-import { reminderMarker } from '../projection.js'
+import { reminderMarker, reminderTagPrefix, tagProjectedReminder } from '../projection.js'
 
 const user = content => ({ role: 'user', content })
 const developer = content => ({ role: 'developer', content })
@@ -15,7 +15,7 @@ const body = {
   conversation: { id: 'fixture' }, prompt: { id: 'fixture', version: '1' },
   input: [switchItem, declaration('clock'), user('go'), developer(tag()), declaration('later')],
 }
-const measure = (payload, previous, texts = ['clock-1', 'clock-2']) => measureWire(payload, texts, previous)
+const measure = (payload, previous, texts = ['clock-1', 'clock-2']) => measureWire(payload, texts.map(tag), previous)
 
 test('the full wire and eviction skeleton both bind all request fields, including omission vs. null', () => {
   const prior = measure(body).wire
@@ -95,4 +95,17 @@ test('ambiguous tagged text and messages with extra blocks stay in the skeleton;
   assert.equal(extraField.wire.skeletonLength, 1, 'a duplicate outside the transcript still makes ownership ambiguous')
   assert.equal(extraField.payload.instructions, 'clock-1')
   assert.deepEqual(measure({ input: [developer(tag() + '\n' + reminderMarker)] }).payload.input, [developer('clock-1')])
+})
+
+test('same-text reminders have separate ownership but a host copy still prevents eviction', () => {
+  const a = tagProjectedReminder('same tick', 1, 1), b = tagProjectedReminder('same tick', 2, 1)
+  const old = { input: [user('start'), developer(a), developer(b)] }
+  const measured = measureWire(old, [a, b])
+  assert.equal(measured.wire.skeletonLength, 1)
+  assert.ok(!JSON.stringify(measured.payload).includes(reminderTagPrefix))
+  const next = { input: [user('start'), developer(a), user('continue')] }
+  assert.ok(extendsWire(measured.wire, measureWire(next, [a], measured.wire).wire, true))
+  const ambiguous = measureWire({ ...old, instructions: b }, [a, b]).wire
+  const changed = measureWire({ ...next, instructions: b }, [a], ambiguous).wire
+  assert.equal(extendsWire(ambiguous, changed, true), false)
 })

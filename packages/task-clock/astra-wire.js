@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { configurationUpdateMarker, reminderMarker } from './projection.js'
+import { configurationUpdateMarker, reminderTagPrefix, stripReminderTags } from './projection.js'
 
 const headerFields = [
   'model', 'instructions', 'tools', 'tool_choice', 'parallel_tool_calls',
@@ -16,24 +16,22 @@ function standaloneText(item) {
   if (['input_text', 'text'].includes(block?.type) && typeof block.text === 'string') return block.text
 }
 
-function stripTag(text) {
-  return text.replaceAll('\n' + reminderMarker, '').replaceAll(reminderMarker, '')
-}
-
 // A provider hook can copy or restructure a tagged message. Strip all copies
 // before sending, but count their original texts to detect ambiguous ownership.
 // Clone only changed branches; Responses payloads are JSON data.
 function clean(value, tagged) {
   if (typeof value === 'string') {
     if (value.includes(configurationUpdateMarker)) throw new Error('Astra Persistent received an extra configuration marker')
-    if (!value.includes(reminderMarker)) return value
+    if (!value.includes(reminderTagPrefix)) return value
     tagged.set(value, (tagged.get(value) ?? 0) + 1)
-    return stripTag(value)
+    const stripped = stripReminderTags(value)
+    if (stripped.includes(reminderTagPrefix)) throw new Error('Astra Persistent received an invalid reminder marker')
+    return stripped
   }
   if (!value || typeof value !== 'object') return value
   let result = value
   for (const key of Object.keys(value)) {
-    if (key.includes(configurationUpdateMarker) || key.includes(reminderMarker)) {
+    if (key.includes(configurationUpdateMarker) || key.includes(reminderTagPrefix)) {
       throw new Error('Astra Persistent received an internal marker in a payload key')
     }
     const child = clean(value[key], tagged)
@@ -50,7 +48,7 @@ function clean(value, tagged) {
 export function measureWire(body, reminders, previous) {
   const tagged = new Map()
   const payload = clean(body, tagged)
-  const own = new Set(reminders.map(text => text + '\n' + reminderMarker))
+  const own = new Set(reminders)
   // An object preserves absent vs. explicit null request fields.
   const header = JSON.stringify(Object.fromEntries(headerFields.map(key => [key, payload[key]])))
   const hash = createHash('sha256').update(header)
